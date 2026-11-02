@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <NoWarn>$(NoWarn);NU1701;CS8618;CS8600;CS8601;CS8602;CS8603;CS8604;CS8625</NoWarn>
+    <AssemblyName>RptHeadless</AssemblyName>
+    <RootNamespace>RptPlotterCs</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="HeadlessMain.cs" />
+    <Compile Include="..\RptPlotterCs\Core\ConstantsAndModels.cs" />
+    <Compile Include="..\RptPlotterCs\Core\ColumnarDataFrame.cs" />
+    <Compile Include="..\RptPlotterCs\Core\QuickStats.cs" />
+    <Compile Include="..\RptPlotterCs\Core\ExpressionEngine.cs" />
+    <Compile Include="..\RptPlotterCs\Core\WaferMapEngine.cs" />
+    <Compile Include="..\RptPlotterCs\Parsers\WatFileParsers.cs" />
+    <Compile Include="..\RptPlotterCs\Analysis\CapAnalysisEngine.cs" />
+    <Compile Include="..\RptPlotterCs\Analysis\DeviceAndWellEngine.cs" />
+    <Compile Include="..\RptPlotterCs\Analysis\MismatchEngine.cs" />
+    <Compile Include="..\RptPlotterCs\Exporters\PptxExporter.cs" />
+  </ItemGroup>
+
+</Project>
