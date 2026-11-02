@@ -1,0 +1,5 @@
+﻿Table Number,table name,Dataframe Column name,Device,MOS Type
+1,"NFET,TEST,Vts, V,0,0,0",median(VtsN_fin4_p25_p7V_uL),NFET,N
+1,"NFET,TEST,Ion,uA/um,0,0,0",median(IONDN_fin4_p25_p7V_uL),NFET,N
+2,"PFET,TEST,Vts, V,0,0,0",median(VtsP_fin4_p25_p7V_uL),PFET,P
+2,"PFET,TEST,Ioff,pA/um,0,0,0",median(IOFDP_fin4_p25_p7V_uL),PFET,P

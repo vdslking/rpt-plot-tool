@@ -1,0 +1,277 @@
+# RPT 互動繪圖工具：專案交接文件（依實際程式碼稽核版）
+> 更新日期：2026-11-02
+> 本版由維護助理直接稽核磁碟上最新程式碼後重寫，取代 2026-10-22 版。
+> 稽核方式：逐檔 AST 抽取結構 + 關鍵行為 grep 驗證 + 在本機 Linux venv 實際執行 `main.py --self-test`（通過）。
+> 舊版文件多處標註「未取得完整內容／需確認」，本版已逐項對實碼更新；與舊版不一致處以本版為準。
+
+---
+
+## 0. 目前實際位置與執行環境（重要變更）
+
+**正式開發位置（2026-11-02 起，含 git repo）：**
+`/home/wilson/projects/rpt_project/`（ext4，git main 分支）
+- `.venv/`：Python 3.14 venv（pandas/numpy/matplotlib/python-pptx/pillow/tkinterdnd2/fastparquet），`main.py --self-test` 通過。
+- `.gitignore` 已排除 `.venv`、`__pycache__`、build/dist、`rpt_tool/test_medium|large.csv`（可用 generate 腳本重產）；`test_small.csv` 與 test_data* 入庫。
+- `.gitattributes` 固定文字檔 CRLF（維持 Windows 風格，勿改）。
+- 備份：`git bundle create ~/backups/rpt/rpt_$(date +%F).bundle --all`（資料涉公司製程，勿推公開 repo）。
+
+**原始碼來源（Windows 分割區，NTFS，留作原始備份，不再直接開發）：**
+`/run/media/wilson/Windows/Users/Wilson_backup/python/.venv/Scripts/rpt_project/`
+（Windows 機上原路徑 C:\Users\00044265\.virtualenvs\myenv\Scripts\rpt_project；NTFS 不適合跑 git）
+
+**注意**：專案原放在 Windows 分割區的 `.venv\Scripts\` 目錄內是歷史遺留（Windows 上 venv 誤建位置）。
+
+---
+
+## 1. 使用者需求與協作方式（維持舊版）
+
+使用者程式能力有限，維護說明應包含：
+1. 修改哪個檔案。
+2. 搜尋哪個函式或原始程式碼。
+3. 哪段刪除、哪段保留。
+4. 可直接複製貼上的完整替換區塊。
+5. 修改後測試步驟與預期結果。
+
+回覆使用繁體中文，保留 Python、GUI、PPT 等技術名稱。
+
+維護原則：
+- 避免不必要的大範圍重寫；修改前閱讀最新程式，不只根據交接文件推測。
+- 不宣稱已執行測試，除非確實取得結果。
+- 主圖、統計與子圖的資料一致性優先。
+- 修改分組、缺值、IQR、絕對值、normalization 或統計權重時，必須說明行為差異。
+- 不擅自重新加入 title 唯一性限制（使用者明確要求取消）。
+- 不自行把不同 testkey、相同尺寸的量測資料合併。
+- 不自行修正 description 中疑似誤植的尺寸，需先確認。
+
+---
+
+## 2. 專案用途與功能
+
+RPT 互動繪圖與報表工具（Tkinter GUI），處理 WAT/電性量測資料。
+
+技術棧：Tkinter/ttk、tkinterdnd2（拖曳載入）、pandas、NumPy、Matplotlib（TkAgg）、python-pptx、Pillow、pywin32（僅 Windows 剪貼簿）、PyInstaller（打包）。
+
+功能清單（全部已在實碼驗證存在）：
+- 主圖：Scatter（公式 X/Y、IQR、Regression、Radius 分組、wafer median 顯示模式、框選+Del 暫時刪點）與 Box（SPEC LSL/TARGET/USL、逐組 IQR）。
+- 右鍵選單：Probability chart、Boxplot 子視窗、Wafer Map、Radius Plot。
+- 子視窗功能：K-chart（含圖表編輯器）、W/L Trend（Fin / No-Fin）、Well Isolation、NDE、Thru-Vcc（含 SRAM 欄位解析）、MM plot（mismatch：Vtlgm/Vtl/ID8 等，Sigma/MeanDelta）、CAP 分析。
+- 資料載入：CSV / Parquet / RPT / LONG / AD5，多檔 concat；拖曳載入；MAP 匯入。
+- 分組：corr_lot / Wafer / GroupName 分組 GUI（啟動時彈窗）。
+- 匯出：圖片（PNG/JPEG/PDF/SVG）、Windows 剪貼簿、現有資料匯出、圖片批次 PPT、Summary 表格 PPT。
+
+---
+
+## 3. 實際專案結構（2026-11-02 磁碟狀態）
+
+```
+rpt_project/                      （共 18,788 行 Python / 29 個 .py）
+├── main.py                    26 行   入口：--self-test 或 bootstrap.main()
+├── make_test_data.py                 小量測試資料產生器
+├── make_test_data_full.py   (11-01)  大量測試資料產生器 → test_data_full/
+├── build_debug.bat                   PyInstaller onedir + console
+├── build_release.bat                 PyInstaller onedir + windowed
+├── plot_settings.csv                 主圖設定檔（title/x_col/y_col/...）
+├── SPEC file.csv                     Box plot 的 SPEC Lo/TARGET/SPEC Hi/FAC
+├── 2026_TD3_SD_Template_Internal.pptx  PPT 範本
+├── PROJECT_HANDOFF.md.txt            本文件
+├── well_isolation.docx               需求文件（Word）
+├── requirements.txt                  python-pptx/matplotlib/numpy/pandas/pillow/tkinterdnd2
+├── .venv/                            Linux Python 3.14.4 venv（本機測試用）
+├── test_data/                        measurements(+part1/2, +with_map), MAP, plot_settings,
+│                                     SPEC, Summarytable.csv, expanded_group.csv, Summary_Report.pptx
+├── test_data_full/                   大量版（measurements/MAP/plot_settings/SPEC/Summarytable）
+└── rpt_tool/
+    ├── __init__.py
+    ├── app.py (469)         PlotApp 組合、request_draw debounce、draw_plot 主流程、Boxtrend 資料快取（_box_cache）
+    ├── bootstrap.py (114)   檔案選擇 → load_and_group_data → PlotApp 啟動
+    ├── constants.py (138)   DEFAULT_COLORS、LAYOUT_TEMPLATE_INDEX、COORD_TABLE_RAW、RPT_MAPPING
+    ├── models.py (37)       Setting、PlotState
+    ├── utils.py (82)        safe_filename、fmt、chunk_points、normal_ppf、iqr_filter_df、parse_float_list_keep_empty
+    ├── expressions.py (2)   僅轉接：from .core_fixes import ExpressionEngine
+    ├── core_fixes.py (664)  ExpressionEngine、split_top_level、optional_float、iqr_filter_df、
+    │                        regression_result、merge_map_coordinates、apply_radius_grouping、
+    │                        prepare_box_data、read_data_files、merge_group_mapping
+    ├── parsers.py (480)     parse_rpt_files / parse_long_files / parse_ad5_files / load_spec_df
+    ├── data.py (460)        load_and_group_data、DataMixin（前處理、setting 解析、reload、MAP 匯入）
+    ├── group_gui.py (238)   open_group_gui：啟動時 corr_lot/Wafer → GroupName 分組視窗
+    ├── ui.py (584)          UIMixin：主介面、按鈕、右鍵選單、色盤編輯、統計 tree、拖曳
+    ├── scatter.py (666)     ScatterMixin：計算/快取、統計、Regression、Radius、暫時刪點
+    ├── distributions.py (527) DistributionMixin：Boxplot 子視窗、Probability chart（NPP 支援 vs Avg/Median % 歸一化）
+    ├── wafer.py (488)       WaferMixin：Wafer Map、Radius Plot
+    ├── kchart.py (1037)     KChartMixin：K-chart 與圖表編輯器
+    ├── wl_trend.py (2259)   WLTrendMixin：Fin / No-Fin W/L Trend
+    ├── device_charts.py (522) DeviceChartMixin：NDE、Thru-Vcc、SRAM 欄位解析
+    ├── well_isolation.py (2740) WellIsolationMixin（實際被 app.py 使用的版本，10-24 最後修改）
+    ├── well_isolation_fixed.py (2470) 【死碼】與上者同名同介面，全專案零引用，勿誤改
+    ├── mm_core.py (557)     MM 純計算：parse_mm_column、build_mm_pairs、calculate_mm、
+    │                        filter_mm_delta、fit_mm_coefficients（ITEMS：Vtlgm/Vtl/ID8...）
+    ├── mm_plot.py (1252)    MMPlotMixin + MMPlotWindow（GUI）
+    ├── cap_analysis.py (1421) CAPAnalysisMixin + _CAPAnalysisWindow + 尺寸表
+    ├── exports.py (270)     ExportMixin：export_summary_ppt / export_current_data / export_ppt_action
+    ├── ppt_helpers.py (400) _duplicate_slide、fill_images_into_table_slides、
+    │                        add_summary_table_slide_multi_label（舊版 summary helper，仍被 import）
+    ├── summary_layout.py (723) SummaryLayout + add_summary_table_slides（新版 Summary，exports 實際呼叫）
+    ├── clipboard.py (43)    copy_fig_to_clipboard_windows（僅 Windows + pywin32）
+    ├── tests_core.py (39)   self_test_core()：expression/agg/IQR/target parsing（已通過）
+    ├── generate_well_iso_test_data.py  Well-iso 測試資料產生器
+    └── test_small/medium/large.csv     僅由 generate_well_iso_test_data.py 產出/使用的測試檔
+```
+
+與舊版文件結構的差異（實碼確認）：
+- 舊文件列出的 `check_ctypes.bat`、`test_summary_layout.py`、`tests/` 目錄、根目錄 `description.csv` / `description_new.csv` **目前磁碟上不存在**。description 尺寸全部內建於 `cap_analysis.py` 的 CAP_GEOMETRY / CAP_OP_GEOMETRY。
+- 新增（舊文件未記錄）：`mm_core.py`、`well_isolation_fixed.py`（死碼）、`make_test_data_full.py`、`test_data_full/`、`rpt_tool/test_*.csv`、本機 `.venv/`。
+
+---
+
+## 4. 架構
+
+Mixin 組合，`app.py`：
+```python
+class PlotApp(UIMixin, DataMixin, ScatterMixin, DistributionMixin, WaferMixin,
+              KChartMixin, WLTrendMixin, DeviceChartMixin, ExportMixin,
+              WellIsolationMixin, MMPlotMixin, CAPAnalysisMixin):
+```
+- 各 Mixin 透過 `self.xxx` 共享狀態；修改方法回傳值時所有呼叫點需同步。
+- `expressions.py` 只是 `core_fixes.ExpressionEngine` 的轉接層，其他模組一律從 `.expressions` import。
+- **已知雙 import**：`app.py` 先 `from .utils import iqr_filter_df`，之後 `from .core_fixes import iqr_filter_df, ...`，後者覆蓋前者，實際生效的是 core_fixes 版。`tests_core.py` 測的卻是 utils 版。整理前不可擅改行為。
+- `well_isolation.py` 與 `well_isolation_fixed.py` 定義同名 `WellIsolationMixin`；app.py 只 import 前者。fixed 版零引用。
+
+啟動流程：`main.py run()` →（`--self-test` 或）`bootstrap.main()` → TkinterDnD.Tk → 選資料檔（多選）→ 選 plot_settings.csv（驗證 title/x_col/y_col 必填、保留空白 title 列）→ `load_and_group_data()`（內含 open_group_gui 分組彈窗）→ 同資料夾找 `SPEC file.csv` → PlotApp。
+
+---
+
+## 5. 重要資料與狀態
+
+- `df_output_raw`：載入後原始資料；MAP 更新時同步（data.py `import_map_dataframe` 用 `merge_map_coordinates` 同步 raw / output / plot_state）。
+- `df_output`：前處理後主資料（Lot、Wafer、Site、GroupName、corr_lot、lot_wafer、量測欄位、可選 MAP 座標）。
+- 輔助鍵：`corr_lot = Lot 前 5 字元`；`lot_wafer = 完整 Lot + "_" + Wafer`。
+- `expanded_group_df`：corr_lot / Wafer / GroupName 對照。
+- `Setting`：title、x_exprs/y_exprs、xlabel/ylabel、x_factor/y_factor、log_x/log_y、do_corner、target_x/target_y、corner_x/corner_y、raw_row。
+- `PlotState`：df_merged（主圖最終篩選後資料）、hue_col、hue_order、color_dict、setting、log_x/log_y。繪圖失敗時重置為空 PlotState（app.py except 分支，已實碼確認）。
+- 快取：`_df_version`（reload/MAP 更新 +1）、`expr._cache`（鍵含 df 身分+version+公式+分組，上限、回傳副本）、`_scatter_cache`、`_setting_cache`、`_well_iso_index`、CAP `trend_cache`（上限 12，達上限整批清）。原地修改 DataFrame 必須手動 `_df_version += 1`。
+
+---
+
+## 6. 核心 FIX 项目实施狀態（實碼驗證）
+
+| 項目 | 磁碟實碼狀態 |
+|---|---|
+| FIX-01 公式快取跨 DataFrame | 已實作：ExpressionEngine 快取鍵含 df 身分/version/公式/分組、max_cache_entries、回傳副本 |
+| FIX-02 最外層逗號切割 | 已實作：core_fixes.split_top_level() |
+| FIX-03 科學記號/反引號欄名 | 已實作：AST 識別 |
+| FIX-04 XY 混合聚合 | 已實作：eval_with_agg()，scatter 逐組呼叫 |
+| FIX-05 全空列不被聚合填值 | 已實作（有效資料遮罩） |
+| FIX-06 同號 Wafer 跨 Lot | 已實作：聚合鍵 ["GroupName", "lot_wafer"]（scatter.py L85）；show median 以 ["lot_wafer", hue_col] 取 wafer median（L378-388） |
+| FIX-07 Log X 回歸反推 | 已實作：regression_result() |
+| FIX-08 座標 0 不被忽略 | 已實作：optional_float() 保留 0；Log 軸下限 >0 驗證在 app.py draw_plot |
+| FIX-09 MAP 更新快取失效 | 已實作：import_map_dataframe 同步 raw/output/plot_state 並 _df_version += 1 |
+| FIX-10 Radius 右鍵 dfp | 已實作：_scatter_stats_and_plot 回傳五項（scatter.py L666），app.py 接收五項；舊文件的型別註記不一致問題已不存在 |
+| FIX-11 Box 與右鍵 IQR 一致 | 已實作：prepare_box_data() 共用資料。目前定義：Scatter=整體依序 X→Y IQR；Box=逐組 IQR。不可未說明就變更 |
+| FIX-12 多檔讀取 | 已實作：read_data_files() 逐檔 concat；Parquet 用 fastparquet |
+| FIX-13 分組 merge 放大 | 已實作：merge_group_mapping validate="many_to_one"（core_fixes L663） |
+| FIX-14 Setting 驗證 | 已實作（NaN factor=1、factor=0 保留、空值不變 "nan"） |
+| FIX-15 繪圖失敗留舊狀態 | 已實作：except 清除 PlotState/統計/圖 + messagebox |
+| FIX-16 重複 title | 唯一性檢查已註解取消（bootstrap L76-77）。get_setting_by_title 取第一筆並以 title 快取 → 同名設定永遠查到第一筆，獨立選取未實作 |
+| FIX-17 Radius 跟隨主圖 Log | 已實作（wafer.py） |
+| FIX-18 Summary 獨立公式引擎 | 已實作：export_summary_ppt 用獨立 `summary_engine = ExpressionEngine()` |
+| FIX-19 圖片 PPT 空白 title 停止 | 已實作：exports.py L205-206（空/NaN title → break），舊版記錄為使用者測試成功 |
+| clipboard finally | 舊版列為待改善，**已修**：OpenClipboard 後 try/finally CloseClipboard |
+
+---
+
+## 7. CAP 分析（cap_analysis.py，1421 行）
+
+- 欄位解析：`COLUMN_PATTERN = ^(C0|Cmin|Cmax|IL)_(OP_)?([NP])(\d{4})$`（忽略大小寫、去前後空白、不合格式略過、格式對但編號未知 → unknown 不猜尺寸）。
+- 尺寸表內建：`CAP_GEOMETRY`（舊系列 11/12/13 共 30 鍵 + 新系列 21/22/23 共 30 鍵，`CAP_GEOMETRY.update()` 併入）；`CAP_OP_GEOMETRY = {"2209": (16, 0.18, 8)}`。
+  - **OP 2209 Nf=8 仍保留，是否誤植仍待使用者確認**（非 OP 2209 是 Nf=6）。
+  - 同系列 OP 重複尺寸（2201 與 2209 OP 皆 (16,0.18,8)）：`metadata.duplicated(["item", xdim])` 報錯保留（L988），不自行合併。
+- 系列選單：**選項文字已改為「LV系列 11/12/13」／「IO系列 21/22/23」**（舊文件寫「舊/新系列」）。`_series_metadata()` 依 testkey 首字元 "1"/"2" 篩選，判斷式兼容舊字串（含 "21/22/23" 者視為新系列）。
+- 資料來源：`self.app.df_output.copy()`（不经主圖 IQR/Log 篩選）；Radius 分組沿用主程式 `_apply_radius_grouping(base_hue_col="GroupName")`。
+- 統計模式 `STAT_MODES`：Wafer median → Group median（預設；groupby Lot+Wafer median → group median，缺 Lot/Wafer 報錯不補值）、Site median、Site mean。
+- 顯示順序：統計 → 倍率 → 可選絕對值 → Log 正值過濾。缺值 reindex 保留 NaN、斷線，不補 0。
+- 同步機制：主視窗輪詢 600ms（`_poll_main`）、重繪 debounce 250ms；`source_signature` 含 id(df_output)、_df_version、color_vars、PlotState hue/hue_order/color_dict、radius 開關；signature 變 → 重載來源、重解析欄位、清 trend_cache。單視窗（再按按鈕 deiconify+lift）。
+- 中文字型 `get_cap_font(preferred)`：candidate 檢查「非新舊系列分析」字形；候選已加入 **WenQuanYi Micro Hei、Droid Sans Fallback（Linux 用）**，其餘為 JhengHei/YaHei/Noto/SimHei/SimSun。無逐字 fallback、不改全域設定。
+- 匯出：PNG/JPEG/PDF/SVG + 右鍵複製整張圖（剪貼簿僅 Windows）。CAP 未接入批次圖片 PPT、無資料匯出。
+
+---
+
+## 8. Well Isolation
+
+- 實際生效：`well_isolation.py`（2740 行，10-24 最後修改）。`well_isolation_fixed.py` 零引用，是重命名前的舊檔，**改 Well-iso 只改 well_isolation.py**。
+- 介面：`_parse_well_iso_column` → `_build_well_iso_index`（快取 `_well_iso_index`）→ `open_well_isolation_window` → `_draw_well_isolation_fig`（rule、measures、stats 位置、split_by_hue、connect_median、spec_config 等）。
+- 測試資料：`rpt_tool/generate_well_iso_test_data.py`（產 test_small/medium/large.csv）。
+
+---
+
+## 9. MM plot
+
+- 計算與 GUI 已分離：`mm_core.py`（純函式）+ `mm_plot.py`（MMPlotWindow）。
+- ITEMS：Vtlgm/Gmmax 系列、Vtl/Vts 系列、ID8/ID1p8/ID25 系列等；`VOLTAGE_ITEMS` 走電壓類計算，其餘為百分比 mismatch。
+- 輸出欄：Group/MOS/Item/Width/Length/X/Sigma/MeanDelta/N/NRaw/NRemoved/Pairs/Source/Unit。
+- 視窗功能：資料/分組控制、維度範圍、重繪、右鍵選單、存圖、複製、統計存檔。
+
+---
+
+## 10. W/L Trend 與裝置圖表
+
+- `wl_trend.py`：Fin 與 No-Fin 兩類欄位解析。No-Fin 欄位例：`VtlN_fp_fin20_p086_IO_UD1p2` → (wat_item, process_tag, fin_token, length_token, io_tag)；**Fin 數換寬度公式：width = (10 + 48×(fin−1))/1000**（L137）。
+- `device_charts.py`：NDE 視窗、Thru-Vcc 視窗、SRAM 欄位解析（`_parse_sram_col`，SRAM 的 length 標記為 "SRAM"）。
+- `kchart.py`：K-chart 依 group 設定逐張繪製 + `_show_k_chart_editor` 圖表編輯器。
+
+---
+
+## 11. 匯出與 PPT
+
+- `export_ppt_action`（圖片 PPT）：依 plot_settings 逐列繪圖插入範本表格；空白/NaN title → break（保留列序）。範本解析：**`os.path.join(os.getcwd(), "2026_TD3_SD_Template_Internal.pptx")`，找不到 → 彈窗讓使用者選檔**。
+  - ⚠ 舊文件建議的 frozen-aware 路徑（`sys.executable` 同層）**未套用**；同時 build_*.bat 卻用 `--add-data` 把範本包進 bundle（會落在 _MEIPASS，不在 cwd）→ 打包版第一次匯出 PPT 會跳選檔視窗。兩邊策略不一致，屬已知待整理項（先統一再改，勿只改一邊）。
+- `export_summary_ppt`：讀 Summarytable CSV（test_data/ 有例檔），用獨立 ExpressionEngine 逐列 eval_with_agg 取 median，實際呼叫 `summary_layout.add_summary_table_slides`（新版排版：字體下限、橫/縱分頁、標籤合併、Diff.% 黃底保留）。`ppt_helpers.add_summary_table_slide_multi_label`（舊版）仍被 import 但 Summary 流程未用。
+- `export_current_data`：匯出目前 df。
+
+---
+
+## 12. 平台限制
+
+- 剪貼簿複製圖片：`clipboard.py` 非 Windows 或無 pywin32 時 showwarning「目前僅支援 Windows + pywin32」，安全退回。
+- 其餘功能（含 GUI、PPT 匯出、CAP）在本機 Linux venv 可執行；self-test 已通過。GUI 全流程尚未在 Linux 逐一人工驗證。
+- Windows 打包（歷史紀錄，未在本機重新驗證）：Debug=onedir+console、Release=onedir+windowed、--noupx 未寫入 bat；曾處理 _ctypes ffi-8.dll 問題（check_ctypes.bat 已不在磁碟）。修改後必須重新打包，分享整個 onedir 資料夾。
+
+---
+
+## 13. 測試
+
+- `main.py --self-test`：expression / agg / IQR / target parsing 核心斷言。**2026-11-02 於本機 Linux venv 實測通過**。
+- `make_test_data.py` / `make_test_data_full.py`：產生 test_data / test_data_full（measurements、MAP、plot_settings、SPEC、Summarytable）。
+- 舊文件 §14 的 CAP 26 項人工測試清單仍有效（於 Windows 或本機 GUI 執行），完整通過紀錄仍未取得。
+
+---
+
+## 14. 已知風險與待處理
+
+優先：
+1. 確認 OP 2209 Nf=8 是否誤植（CAP_OP_GEOMETRY 覆寫是否移除）。
+2. 決定同系列同尺寸多 testkey（OP 2201/2209）的顯示/統計規則（目前保留報錯）。
+3. PPT 範本路徑策略統一（cwd vs frozen vs --add-data 三包不一致，見 §11）。
+4. 重複 title 改獨立 ID 選取（目前一律第一筆；同名圖片暫存檔可能覆寫）。
+5. 清理 `well_isolation_fixed.py` 死碼（先經使用者同意再刪）。
+6. 整理 utils/core_fixes 雙 `iqr_filter_df`（tests_core 測 utils 版、app 用 core_fixes 版）。
+7. 執行 CAP / 各子視窗完整人工測試（Python 與 EXE 分開記錄）。
+
+中期：
+- description 外部 CSV 真正解析（含區段表頭、NMOS/PMOS、OP/非 OP 區塊）；目前全部內建。
+- CAP 資料匯出、CAP 加入批次 PPT（均未實作）。
+- get_cap_font 快取；隨程式附帶中文字型。
+- 大資料快取失效效能；無可用字型時視窗初始化清理。
+- 建議改立 git repo（目前無版本控制）。
+
+---
+
+## 15. 新維護者最小閱讀清單
+
+CAP：cap_analysis.py → app.py → ui.py → models.py → core_fixes.py（apply_radius_grouping）→ clipboard.py
+主圖/資料：data.py → scatter.py → core_fixes.py（ExpressionEngine、prepare_box_data）
+Well-iso：well_isolation.py（勿讀 fixed 版）
+MM：mm_core.py → mm_plot.py
+匯出：exports.py → summary_layout.py（→ ppt_helpers.py 僅圖片 PPT）
+啟動/打包：main.py → bootstrap.py → build_*.bat
+
+不要只依本文件直接覆蓋整個模組；修改前讀最新原始碼。未取得測試結果的項目，維持「已提供方案／待驗證」，不要改寫成「已完成」。

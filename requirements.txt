@@ -1,0 +1,8 @@
+# Could not map: win32clipboard
+python-pptx
+matplotlib
+numpy
+pandas
+pillow
+tkinterdnd2
+tkinterdnd2

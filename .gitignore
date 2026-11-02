@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# 虛擬環境
+.venv/
+venv/
+env/
+
+# IDE
+.idea/
+*.swp
+*~
+
+# 執行期產物
+*.log
+*.tmp
+Summary_Report.pptx
+~$*
+
+# 系統檔
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,8 @@
+﻿title,x_col,y_col,Target_X,Target_Y,log_x,log_y,xlabel,ylabel,x-factor,y-factor,Corner,Corner_X,Corner_Y,Category,layout_type
+01 Linear,X,Y,"-1,1,3","2,6,10",False,False,X,Y,1.0,1.0,False,,,,1
+02 Mixed Aggregate,"A,mean(A)","B,mean(B)",,,False,False,X,Y,1.0,1.0,False,,,,1
+03 Multi-column Median,"median(A,B)","mean(A,B)",,,False,False,X,Y,1.0,1.0,False,,,,1
+04 Scientific,1e-6*A,`欄位 含空白`*2,,,False,False,X,Y,1.0,1.0,False,,,,1
+05 Log X,PositiveX,2*log10(PositiveX)+1,"1,4,8","1,2.204119982655925,3",True,False,X,Y,1.0,1.0,False,,,,1
+06 Log Y,PositiveX,LogY,"1,4,8","10,63.09573444801933,1000",False,True,X,Y,1.0,1.0,False,,,,1
+07 Log XY,PositiveX,LogXY,"1,4,8","3,48,192",True,True,X,Y,1.0,1.0,False,,,,1

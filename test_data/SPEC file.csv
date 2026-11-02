@@ -1,0 +1,3 @@
+﻿Item,FAC,SPEC Lo,TARGET,SPEC Hi
+Outlier,1.0,0.0,2.0,10.0
+IOF_TEST,1.0,1e-10,1e-09,1e-05

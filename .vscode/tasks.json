@@ -1,0 +1,26 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "bench-well-iso",
+			"type": "shell",
+			"command": "& 'c:\\Users\\Wilson\\python\\.venv\\Scripts\\python.exe' 'c:\\Users\\Wilson\\.copilot\\session-state\\8c4f85b3-159d-476b-93d5-6cc40cc2e7cb\\files\\bench_well_iso.py' > 'c:\\Users\\Wilson\\.copilot\\session-state\\8c4f85b3-159d-476b-93d5-6cc40cc2e7cb\\files\\bench_out.txt' 2>&1",
+			"isBackground": true,
+			"problemMatcher": []
+		},
+		{
+			"label": "bench-well-iso2",
+			"type": "shell",
+			"command": "c:/Users/Wilson/python/.venv/Scripts/python.exe c:/Users/Wilson/.copilot/session-state/8c4f85b3-159d-476b-93d5-6cc40cc2e7cb/files/bench_well_iso.py > c:/Users/Wilson/.copilot/session-state/8c4f85b3-159d-476b-93d5-6cc40cc2e7cb/files/bench_out.txt 2>&1",
+			"isBackground": false,
+			"problemMatcher": []
+		},
+		{
+			"label": "bench-well-iso3",
+			"type": "shell",
+			"command": "c:/Users/Wilson/python/.venv/Scripts/python.exe c:/Users/Wilson/.copilot/session-state/8c4f85b3-159d-476b-93d5-6cc40cc2e7cb/files/bench_well_iso.py > c:/Users/Wilson/.copilot/session-state/8c4f85b3-159d-476b-93d5-6cc40cc2e7cb/files/bench_out.txt 2>&1",
+			"isBackground": false,
+			"problemMatcher": []
+		}
+	]
+}

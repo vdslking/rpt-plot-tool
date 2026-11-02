@@ -1,0 +1,4 @@
+﻿Table Number,table name,Dataframe Column name,Device,MOS Type
+1,"Device,TEST,A,unit,0,0,0",median(A),Synthetic,N
+1,",TEST,B,unit,0,0,0",mean(B),Synthetic,N
+1,",TEST,A+B,unit,0,0,0","median(A,B)",Synthetic,N
