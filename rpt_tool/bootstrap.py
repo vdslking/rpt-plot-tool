@@ -9,6 +9,7 @@ from tkinter import filedialog, messagebox
 from tkinterdnd2 import TkinterDnD
 
 from .app import PlotApp
+from .core_fixes import DATA_FILE_TYPE_FILTERS
 from .data import load_and_group_data
 from .parsers import load_spec_df
 
@@ -21,16 +22,7 @@ def main():
         paths = filedialog.askopenfilenames(
             parent=root,
             title="選擇資料檔案",
-            filetypes=[
-                (
-                    "支援的資料檔",
-                    "*.csv *.parquet *.rpt *.RPT "
-                    "*.long *.LONG *.ad5 *.AD5",
-                ),
-                ("CSV", "*.csv"),
-                ("Parquet", "*.parquet"),
-                ("所有檔案", "*.*"),
-            ],
+            filetypes=DATA_FILE_TYPE_FILTERS,
         )
 
         if not paths:

@@ -605,43 +605,112 @@ def prepare_box_data(
     return final_df, names, arrays, stats
 
 
+SUPPORTED_DATA_EXTENSIONS = (".csv", ".parquet", ".rpt", ".long", ".ad5")
+
+# 開檔對話框共用的過濾清單：
+# 第一項是「所有支援的資料檔」混在一起，可以直接混合選取不同附檔名。
+DATA_FILE_TYPE_FILTERS = [
+    (
+        "支援的資料檔（可混合選取）",
+        "*.csv *.parquet *.rpt *.RPT *.long *.LONG *.ad5 *.AD5",
+    ),
+    ("CSV", "*.csv"),
+    ("Parquet", "*.parquet"),
+    ("RPT", "*.rpt *.RPT"),
+    ("LONG", "*.long *.LONG"),
+    ("AD5", "*.ad5 *.AD5"),
+    ("所有檔案", "*.*"),
+]
+
+
+def read_parquet_file(path):
+    """
+    讀單個 parquet。
+
+    原本寫死 engine="fastparquet"，但只有 pyarrow 的環境會直接 ImportError，
+    所以改成 fastparquet 可用就用它，否則退回 pyarrow。
+    """
+    try:
+        import fastparquet  # noqa: F401
+        engine = "fastparquet"
+    except ImportError:
+        engine = "pyarrow"
+
+    return pd.read_parquet(path, engine=engine)
+
+
 def read_data_files(paths, parsers=None):
+    """
+    讀取並合併資料檔。
+
+    支援「混合選取」：一次可以同時選 .rpt / .long / .ad5 / .csv / .parquet，
+    每個檔案依自己的副檔名走對應解析器，最後再把各組結果 concat 起來。
+    檔案順序保留使用者選取的先后順序（同副檔名相鄰處理）。
+    """
     paths = [Path(path) for path in paths]
     if not paths:
         raise ValueError("未提供檔案")
 
-    extensions = {path.suffix.lower() for path in paths}
-    if len(extensions) != 1:
-        raise ValueError("一次只能讀取相同類型的檔案")
-
-    extension = next(iter(extensions))
     parsers = parsers or {}
 
-    if extension in parsers:
-        return parsers[extension](tuple(str(path) for path in paths))
+    # 依副檔名分組（大小寫不拘），保留選取順序
+    groups = OrderedDict()
+    for path in paths:
+        groups.setdefault(path.suffix.lower(), []).append(path)
 
-    if extension == ".csv":
-        frames = [
-            pd.read_csv(
-                path,
-                dtype={
-                    "Lot": str,
-                    "Site": str,
-                    "GroupName": str,
-                },
+    unsupported = sorted(
+        extension
+        for extension in groups
+        if extension not in parsers
+        and extension not in SUPPORTED_DATA_EXTENSIONS
+    )
+    if unsupported:
+        raise ValueError(
+            "不支援的格式：" + ", ".join(unsupported)
+            + "（可用：" + ", ".join(SUPPORTED_DATA_EXTENSIONS) + "）"
+        )
+
+    frames = []
+
+    for extension, group in groups.items():
+        if extension in parsers:
+            frame = parsers[extension](tuple(str(path) for path in group))
+        elif extension == ".csv":
+            frame = pd.concat(
+                [
+                    pd.read_csv(
+                        path,
+                        dtype={
+                            "Lot": str,
+                            "Site": str,
+                            "GroupName": str,
+                        },
+                    )
+                    for path in group
+                ],
+                ignore_index=True,
+                sort=False,
             )
-            for path in paths
-        ]
-    elif extension == ".parquet":
-        frames = [
-            pd.read_parquet(
-                path,
-                engine="fastparquet",
+        elif extension == ".parquet":
+            frame = pd.concat(
+                [
+                    read_parquet_file(path)
+                    for path in group
+                ],
+                ignore_index=True,
+                sort=False,
             )
-            for path in paths
-        ]
-    else:
-        raise ValueError(f"不支援的格式：{extension}")
+        else:  # pragma: no cover - 已被 unsupported 檢查擋掉
+            raise ValueError(f"不支援的格式：{extension}")
+
+        if frame is not None and not frame.empty:
+            frames.append(frame)
+
+    if not frames:
+        return pd.DataFrame()
+
+    if len(frames) == 1:
+        return frames[0]
 
     return pd.concat(frames, ignore_index=True, sort=False)
 

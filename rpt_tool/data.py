@@ -24,6 +24,7 @@ from .core_fixes import (
     merge_map_coordinates,
     read_data_files,
     merge_group_mapping,
+    DATA_FILE_TYPE_FILTERS,
 )
 
 
@@ -51,14 +52,27 @@ def load_and_group_data(parent, file_paths):
     if not df.columns.is_unique:
         raise ValueError("資料包含重複欄位名稱")
 
-    extension = os.path.splitext(file_paths[0])[1].lower()
-    needs_regroup = extension in {".rpt", ".long", ".ad5", ".parquet"}
+    extensions = {
+        os.path.splitext(path)[1].lower()
+        for path in file_paths
+    }
 
-    required = (
-        ["Lot", "Wafer", "Site"]
-        if extension in {".rpt", ".long", ".ad5"}
-        else ["Lot", "Wafer", "GroupName"]
-    )
+    if len(extensions) > 1:
+        summary = ", ".join(
+            f"{extension} × {sum(1 for path in file_paths if os.path.splitext(path)[1].lower() == extension)}"
+            for extension in sorted(extensions)
+        )
+        print(f"[INFO] 混合讀取 {len(file_paths)} 個檔案：{summary}")
+
+    # 原始機台檔（RPT/LONG/AD5）沒有 GroupName，一定要走分組 UI。
+    # 混合選取時：只要有任何一個原始機台檔，就比照辦理。
+    raw_table_extensions = {".rpt", ".long", ".ad5"}
+    needs_regroup = bool(extensions & (raw_table_extensions | {".parquet"}))
+
+    if extensions & raw_table_extensions:
+        required = ["Lot", "Wafer", "Site"]
+    else:
+        required = ["Lot", "Wafer", "GroupName"]
 
     missing = [column for column in required if column not in df]
     if missing:
@@ -267,16 +281,7 @@ class DataMixin:
             file_paths = filedialog.askopenfilenames(
                 parent=self.root,
                 title="重新選擇資料",
-                filetypes=[
-                    (
-                        "支援的資料檔",
-                        "*.csv *.parquet *.rpt *.RPT "
-                        "*.long *.LONG *.ad5 *.AD5",
-                    ),
-                    ("CSV", "*.csv"),
-                    ("Parquet", "*.parquet"),
-                    ("所有檔案", "*.*"),
-                ],
+                filetypes=DATA_FILE_TYPE_FILTERS,
             )
 
         if not file_paths:
