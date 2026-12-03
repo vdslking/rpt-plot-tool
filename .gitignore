@@ -26,3 +26,6 @@ Summary_Report.pptx
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# 本機效能實驗區（benchmark 腳本、npz/prof 快照、合成測試資料）
+perf_lab/
