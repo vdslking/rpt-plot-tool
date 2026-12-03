@@ -4,6 +4,31 @@
 支援 Scatter / Boxtrend 主圖、多種分析子圖（Wafer Map、K-chart、W/L Trend 等），
 以及圖片、剪貼簿與 PowerPoint 匯出。
 
+## 介面截圖
+
+> 以下為實際執行本程式取得的 GUI 截圖（資料來源為 `test_data/`、`test_data_full/`
+> 與 W/L 合成測試資料，皆為模擬資料，不含真實製程數據）。
+
+### 主圖 Scatter
+
+![主圖 Scatter](docs/screenshots/main_scatter.png)
+
+### 主圖 Box（Boxtrend，含 SPEC 參考線）
+
+![主圖 Boxtrend](docs/screenshots/main_box.png)
+
+### Wafer Map
+
+![Wafer Map](docs/screenshots/wafer_map.png)
+
+### K-chart（含圖表編輯器）
+
+![K-chart](docs/screenshots/k_chart.png)
+
+### W/L Trend（No-Fin 器件）
+
+![W/L Trend](docs/screenshots/wl_trend.png)
+
 ## 功能總覽
 
 ### 主圖
