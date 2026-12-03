@@ -9,6 +9,8 @@ import numpy as np
 
 import pandas as pd
 
+import matplotlib
+
 import tkinter as tk
 
 from tkinter import filedialog, ttk, messagebox, colorchooser
@@ -29,6 +31,520 @@ from matplotlib.ticker import (
 
 from .clipboard import copy_fig_to_clipboard_windows
 
+
+# =====================================================================
+# 模組層級常數與快取
+#
+# W/L Trend 的效能熱點幾乎都來自「每次重繪都把同一件事再做一次」：
+#   1. 欄位名稱正規表示式（原本在 for 迴圈內 repeated compile）
+#   2. 數值欄位字串 -> float（pd.to_numeric，每欄都要處理整段字串）
+#   3. 依 GroupName 逐群做一次全欄布林遮罩
+#   4. 每個 (WAT item, X 點, 群組) 都做 2D 進階索引 + ravel + 多次整塊複製
+# 下面把這些都改成「同一份 df 只做一次，之後直接重用」。
+# =====================================================================
+WL_METADATA_COLUMNS = [
+    "column",
+    "wat_item",
+    "width_token",
+    "length_token",
+    "width",
+    "length",
+    "testkey",
+    "drain",
+    "device",
+    "testkey_type",
+    "process_tag",
+    "fin_count",
+    "io_tag",
+]
+
+# 新 Fin 格式：WAT_ITEM_PROCESS_FIN_LENGTH_TESTKEY[_DEVICE]
+_WL_FIN_TOKEN_RE = re.compile(
+    r"fin(?P<fin_count>\d+)",
+    flags=re.IGNORECASE,
+)
+
+_WL_LENGTH_TOKEN_RE = re.compile(
+    r"(?:p\d+|\d+(?:[p.]\d+)?)",
+    flags=re.IGNORECASE,
+)
+
+# 原本的 W/L 格式（原本每根欄位都在迴圈內 re.compile 一次）
+_WL_LEGACY_RE = re.compile(
+    r"^(?P<wat_item>.+)_"
+    r"(?P<width>(?:\d+(?:[p.]\d+)?|p\d+))_"
+    r"(?P<length>(?:\d+(?:[p.]\d+)?|p\d+))_"
+    r"(?P<testkey>[A-Za-z][A-Za-z0-9]*)_"
+    r"(?P<drain>D\d+)_"
+    r"(?P<device>[^_]+)"
+    r"(?:_(?P<testkey_type>[^_]+))?$",
+    flags=re.IGNORECASE,
+)
+
+_WL_TOKEN_FLOAT_CACHE = {}
+_WL_FIN_WIDTH_CACHE = {}
+
+_WL_SPEC_CATEGORY_VALUES = (
+    "Thru-W/L",
+    "Thru-W/L_NoFin",
+    "Thru-WL",
+)
+
+
+def _wl_token_to_float_core(token):
+    """欄位名稱裡的數值 token -> float（不做快取）。"""
+    text = str(token).strip().lower()
+
+    if not text:
+        return np.nan
+
+    try:
+        if text.startswith("p"):
+            text = "0." + text[1:]
+        else:
+            text = text.replace("p", ".")
+
+        return float(text)
+
+    except (TypeError, ValueError):
+        return np.nan
+
+
+def wl_token_to_float_cached(token):
+    """
+    同一個 length/width token 會在成百上千根欄位裡重複出現，
+    用 dict 快取避免重複字串處理。
+    """
+    if token is None:
+        return np.nan
+
+    if not isinstance(token, str):
+        return _wl_token_to_float_core(token)
+
+    cached = _WL_TOKEN_FLOAT_CACHE.get(token)
+
+    if cached is not None:
+        return cached
+
+    value = _wl_token_to_float_core(token)
+
+    if len(_WL_TOKEN_FLOAT_CACHE) > 50000:
+        _WL_TOKEN_FLOAT_CACHE.clear()
+
+    _WL_TOKEN_FLOAT_CACHE[token] = value
+    return value
+
+
+def fin_width_um(fin_count):
+    """
+    Nfin -> Width (um)：W = (10 + 48 * (Nfin - 1)) / 1000
+    """
+    width = _WL_FIN_WIDTH_CACHE.get(fin_count)
+
+    if width is None:
+        width = (10 + 48 * (fin_count - 1)) / 1000.0
+        _WL_FIN_WIDTH_CACHE[fin_count] = width
+
+    return width
+
+
+def parse_no_fin_wl_columns(columns):
+    """
+    解析欄位名稱，回傳 W/L metadata DataFrame。
+
+    支援新 Fin 格式：
+        WAT_ITEM_PROCESS_FIN_LENGTH_TESTKEY
+        WAT_ITEM_PROCESS_FIN_LENGTH_TESTKEY_DEVICE
+    例如：
+        VtlN_fp_fin20_p086_IO_UD1p2
+        VtlP_fp_fin4_p15_IO
+
+    也支援原本格式：
+        WAT_ITEM_WIDTH_LENGTH_TESTKEY_DRAIN_DEVICE
+        WAT_ITEM_WIDTH_LENGTH_TESTKEY_DRAIN_DEVICE_TESTKEYTYPE
+    """
+    records = []
+
+    add_record = records.append
+
+    for col in columns:
+        col_text = str(col).strip()
+        parts = col_text.split("_")
+
+        # -------------------------------------------------
+        # 新 Fin 格式：4 或 5 個底線，分別是 5 或 6 個 token
+        # WAT_ITEM_PROCESS_FIN_LENGTH_TESTKEY[_DEVICE]
+        # -------------------------------------------------
+        if len(parts) in (5, 6):
+            wat_item, process_tag, fin_token, length_token, io_tag = parts[:5]
+
+            # 最後一段是 Testkey；沒有時使用 DEFAULT
+            testkey = parts[5] if len(parts) == 6 else "DEFAULT"
+
+            # Device 由 WAT Item 結尾判斷，而不是取欄位尾段
+            wat_item_upper = wat_item.strip().upper()
+            if wat_item_upper.endswith("N"):
+                device = "N"
+            elif wat_item_upper.endswith("P"):
+                device = "P"
+            else:
+                device = "DEFAULT"
+
+            fin_match = _WL_FIN_TOKEN_RE.fullmatch(fin_token)
+            length_match = _WL_LENGTH_TOKEN_RE.fullmatch(length_token)
+
+            if fin_match and length_match:
+                fin_count = int(fin_match.group("fin_count"))
+                length_value = wl_token_to_float_cached(length_token)
+
+                if fin_count > 0 and not pd.isna(length_value):
+                    add_record({
+                        "column": col,
+                        "wat_item": wat_item,
+                        "width_token": fin_token,
+                        "length_token": length_token,
+                        "width": fin_width_um(fin_count),
+                        "length": length_value,
+
+                        # UD1p2 等才是 Testkey；缺少時為 DEFAULT
+                        "testkey": testkey,
+                        "testkey_type": testkey,
+
+                        "drain": None,
+                        "device": device,
+                        "process_tag": process_tag,
+                        "fin_count": fin_count,
+                        "io_tag": io_tag,
+                    })
+                    continue
+
+        # -------------------------------------------------
+        # 原本的 W/L 格式
+        # -------------------------------------------------
+        match = _WL_LEGACY_RE.fullmatch(col_text)
+        if not match:
+            continue
+
+        info = match.groupdict()
+        width_value = wl_token_to_float_cached(info["width"])
+        length_value = wl_token_to_float_cached(info["length"])
+
+        if pd.isna(width_value) or pd.isna(length_value):
+            continue
+
+        add_record({
+            "column": col,
+            "wat_item": info["wat_item"],
+            "width_token": info["width"],
+            "length_token": info["length"],
+            "width": width_value,
+            "length": length_value,
+            "testkey": info["testkey"],
+            "drain": info["drain"],
+            "device": info["device"],
+            "testkey_type": info["testkey_type"] or "DEFAULT",
+            "process_tag": None,
+            "fin_count": np.nan,
+            "io_tag": None,
+        })
+
+    return pd.DataFrame(records, columns=WL_METADATA_COLUMNS)
+
+
+def normalize_wat_current(values, wat_item, width):
+    """
+    根據 WAT item 做 Width normalization（與舊版行為、計算順序完全相同）。
+
+    ID*： A / um -> uA/um ： value / width * 1e6
+    IOF*：A / um -> pA/um ： value / width * 1e12
+    其他：不做 normalization
+    """
+    item_upper = str(wat_item).strip().upper()
+
+    try:
+        width = float(width)
+    except (TypeError, ValueError):
+        return values
+
+    if not np.isfinite(width) or width <= 0:
+        return values
+
+    # IOF 必須在 ID 前面判斷
+    if item_upper.startswith("IOF"):
+        return values / width * 1e12
+
+    if item_upper.startswith("ID"):
+        return values / width * 1e6
+
+    return values
+
+
+def prepare_no_fin_metadata_view(metadata_df):
+    """
+    預先算好之後每次篩選都要用的欄位。
+
+    舊版在每次 refresh / redraw / subplot 都重做
+    `.astype(str)`、`.astype(float)`、`np.isclose(...)`，
+    這裡一次算好，之後只是純比較。
+    """
+    view = metadata_df.copy()
+
+    view["_key_device"] = view["device"].astype(str)
+    view["_key_type"] = view["testkey_type"].astype(str)
+    view["_key_item"] = view["wat_item"].astype(str).str.strip()
+    view["_num_width"] = pd.to_numeric(view["width"], errors="coerce")
+    view["_num_length"] = pd.to_numeric(view["length"], errors="coerce")
+
+    return view
+
+
+def _empty_positions():
+    return np.empty(0, dtype=np.intp)
+
+
+def group_row_positions(hue_series, hue_order):
+    """
+    一次 factorize 取得所有群組的列位置。
+
+    舊版是「每個群組做一次整欄布林遮罩」-> O(列數 x 群組數)，
+    群組多時（幾十個 GroupName）這一段會變成明顯的固定開銷。
+    行為與舊版一致：NaN 列不屬於任何群組，
+    hue_order 裡不存在/為 NaN 的項目得到空集合。
+    """
+    positions = {}
+
+    try:
+        codes, uniques = pd.factorize(hue_series, sort=False)
+        label_to_code = {}
+
+        for index, label in enumerate(uniques):
+            label_to_code.setdefault(label, index)
+
+        valid_mask = codes >= 0
+        valid_codes = codes[valid_mask]
+        valid_positions = np.flatnonzero(valid_mask)[np.argsort(valid_codes, kind="stable")]
+
+        starts = np.searchsorted(valid_codes, np.arange(len(uniques)), side="left")
+        ends = np.searchsorted(valid_codes, np.arange(len(uniques)), side="right")
+
+        for hue_value in hue_order:
+            code = None
+
+            try:
+                code = label_to_code.get(hue_value)
+            except TypeError:
+                code = None
+
+            if code is None:
+                positions[hue_value] = _empty_positions()
+            else:
+                positions[hue_value] = valid_positions[starts[code]:ends[code]]
+
+        return positions
+
+    except (TypeError, ValueError):
+        # 極端情況（例如欄位內容不可 hash）退回舊版逐群遮罩
+        for hue_value in hue_order:
+            mask = hue_series.eq(hue_value).fillna(False).to_numpy(dtype=bool)
+            positions[hue_value] = np.flatnonzero(mask)
+
+        return positions
+
+
+class WLPlotCache:
+    """
+    綁定單一 df_output 的繪圖資料快取。
+
+    - column_array()    ：欄位字串 -> float64 只做一次
+    - group_positions() ：依 hue_col / hue_order 的列位置只做一次
+    - element_values()  ：某群組、某欄位「已过滤 + 未 normalization」的數值只做一次
+    - group_median()    ：一個 geometry 點在該群組的 median
+
+    median 的數值內容與舊版逐點 2D 進階索引算法完全相同：
+      1) 先丟掉非有限值
+      2) leakage log 模式下取 abs 並丢弃 <=0
+      3) normalization（/width * 1e12 或 1e6，順序不變）
+      4) 再丢一次非有限值
+      5) np.median
+    """
+
+    MAX_NUMERIC_COLUMNS = 4000
+    MAX_ELEMENT_KEYS = 120000
+
+    def __init__(self, df, hue_col, hue_order):
+        self.df = df
+        self.hue_col = hue_col
+        self.hue_order = hue_order
+
+        self._column_arrays = {}
+        self._group_positions = None
+        self._elements = {}
+
+    def column_array(self, name):
+        cached = self._column_arrays.get(name)
+
+        if cached is not None:
+            return cached
+
+        if name not in self.df.columns:
+            return None
+
+        series = self.df[name]
+
+        # 重複欄名會讓「名稱 -> 位置」不明確，明確提示（與舊版一致）
+        if isinstance(series, pd.DataFrame):
+            raise ValueError(
+                "本次繪圖欄位包含重複名稱，請先確認 df_output 的重複欄位。"
+            )
+
+        array = pd.to_numeric(
+            series,
+            errors="coerce",
+        ).to_numpy(dtype=float, na_value=np.nan)
+
+        if len(self._column_arrays) > self.MAX_NUMERIC_COLUMNS:
+            self._column_arrays.clear()
+
+        self._column_arrays[name] = array
+        return array
+
+    def group_positions(self):
+        if self._group_positions is None:
+            self._group_positions = group_row_positions(
+                self.df[self.hue_col],
+                self.hue_order,
+            )
+
+        return self._group_positions
+
+    @staticmethod
+    def _element_key(column, hue_value, use_leakage_log, wat_item):
+        leak_mode = 1 if (
+            use_leakage_log
+            and str(wat_item).strip().upper().startswith("IOF")
+        ) else 0
+
+        return (column, hue_value, leak_mode)
+
+    def element_values(self, column, hue_value, wat_item, use_leakage_log):
+        key = self._element_key(column, hue_value, use_leakage_log, wat_item)
+
+        cached = self._elements.get(key)
+
+        if cached is not None:
+            return cached
+
+        row_positions = self.group_positions().get(hue_value)
+        column_array = self.column_array(column)
+
+        if (
+            row_positions is None
+            or row_positions.size == 0
+            or column_array is None
+        ):
+            values = np.empty(0, dtype=float)
+        else:
+            # 步驟 1：只取目前群組的列，並丢掉非有限值
+            values = column_array[row_positions]
+            values = values[np.isfinite(values)]
+
+            # 步驟 2：Log Y 無法繪製 0 與負值
+            if key[2]:
+                values = np.abs(values)
+                values = values[values > 0]
+
+        if len(self._elements) > self.MAX_ELEMENT_KEYS:
+            self._elements.clear()
+
+        self._elements[key] = values
+        return values
+
+    def group_median(self, column_names, hue_value, wat_item, width, use_leakage_log=False):
+        parts = [
+            self.element_values(column, hue_value, wat_item, use_leakage_log)
+            for column in column_names
+        ]
+        parts = [part for part in parts if part.size]
+
+        if not parts:
+            return np.nan
+
+        if len(parts) == 1:
+            values = parts[0]
+        else:
+            values = np.concatenate(parts)
+
+        # 步驟 3 + 4：normalization 後再过滤一次（順序與舊版相同）
+        values = normalize_wat_current(
+            values=values,
+            wat_item=wat_item,
+            width=width,
+        )
+        values = np.asarray(values, dtype=float)
+        values = values[np.isfinite(values)]
+
+        if values.size == 0:
+            return np.nan
+
+        return float(np.median(values))
+
+
+def parse_target_x(value, allow_sequence=True):
+    """Target_X 字串 -> [low, target, high]（與舊版行為相同）。"""
+    if pd.isna(value):
+        return [np.nan, np.nan, np.nan]
+
+    if allow_sequence and isinstance(value, (list, tuple, np.ndarray)):
+        if len(value) >= 3:
+            try:
+                return [float(value[0]), float(value[1]), float(value[2])]
+            except (TypeError, ValueError):
+                return [np.nan, np.nan, np.nan]
+
+    text = str(value)
+
+    for ch in ["[", "]", "(", ")", "{", "}"]:
+        text = text.replace(ch, "")
+
+    parts = text.split(",")
+
+    if len(parts) < 3:
+        return [np.nan, np.nan, np.nan]
+
+    try:
+        return [
+            float(parts[0].strip()),
+            float(parts[1].strip()),
+            float(parts[2].strip()),
+        ]
+    except (TypeError, ValueError):
+        return [np.nan, np.nan, np.nan]
+
+
+def build_spec_lookup(settings_df):
+    """
+    把 settings_df 整理成「x_col -> 列位置」與必要欄位，
+    後續查 Spec 不再每點都做布林遮罩。
+    """
+    if settings_df is None or settings_df.empty:
+        return None, {}
+
+    if not {"x_col", "Target_X"}.issubset(settings_df.columns):
+        return None, {}
+
+    columns = ["x_col", "Target_X"]
+
+    if "Category" in settings_df.columns:
+        columns.append("Category")
+
+    spec_table = settings_df.loc[:, columns].copy()
+    spec_table["x_col"] = spec_table["x_col"].astype(str)
+
+    spec_positions = spec_table.groupby("x_col", sort=False).indices
+
+    return spec_table, spec_positions
+
+
 class WLTrendMixin:
     def _wl_token_to_float(self, token):
         """
@@ -43,21 +559,7 @@ class WLTrendMixin:
         if token is None:
             return np.nan
 
-        text = str(token).strip().lower()
-
-        if not text:
-            return np.nan
-
-        try:
-            if text.startswith("p"):
-                text = "0." + text[1:]
-            else:
-                text = text.replace("p", ".")
-
-            return float(text)
-
-        except (TypeError, ValueError):
-            return np.nan
+        return wl_token_to_float_cached(token)
 
     def _parse_no_fin_wl_columns(self):
         """
@@ -73,131 +575,10 @@ class WLTrendMixin:
             WAT_ITEM_WIDTH_LENGTH_TESTKEY_DRAIN_DEVICE
             WAT_ITEM_WIDTH_LENGTH_TESTKEY_DRAIN_DEVICE_TESTKEYTYPE
         """
-        metadata_columns = [
-            "column",
-            "wat_item",
-            "width_token",
-            "length_token",
-            "width",
-            "length",
-            "testkey",
-            "drain",
-            "device",
-            "testkey_type",
-            "process_tag",
-            "fin_count",
-            "io_tag",
-        ]
-
         if self.df_output is None or self.df_output.empty:
-            return pd.DataFrame(columns=metadata_columns)
+            return pd.DataFrame(columns=WL_METADATA_COLUMNS)
 
-        records = []
-
-        for col in self.df_output.columns:
-            col_text = str(col).strip()
-            parts = col_text.split("_")
-
-            # -------------------------------------------------
-            # 新 Fin 格式：4 或 5 個底線，分別是 5 或 6 個 token
-            # WAT_ITEM_PROCESS_FIN_LENGTH_TESTKEY[_DEVICE]
-            # -------------------------------------------------
-            if len(parts) in (5, 6):
-                wat_item, process_tag, fin_token, length_token, io_tag = parts[:5]
-
-                # 最後一段是 Testkey；沒有時使用 DEFAULT
-                testkey = parts[5] if len(parts) == 6 else "DEFAULT"
-
-                # Device 由 WAT Item 結尾判斷，而不是取欄位尾段
-                wat_item_upper = wat_item.strip().upper()
-                if wat_item_upper.endswith("N"):
-                    device = "N"
-                elif wat_item_upper.endswith("P"):
-                    device = "P"
-                else:
-                    device = "DEFAULT"
-
-                fin_match = re.fullmatch(
-                    r"fin(?P<fin_count>\d+)",
-                    fin_token,
-                    flags=re.IGNORECASE,
-                )
-
-                length_match = re.fullmatch(
-                    r"(?:p\d+|\d+(?:[p.]\d+)?)",
-                    length_token,
-                    flags=re.IGNORECASE,
-                )
-
-                if fin_match and length_match:
-                    fin_count = int(fin_match.group("fin_count"))
-                    length_value = self._wl_token_to_float(length_token)
-
-                    if fin_count > 0 and not pd.isna(length_value):
-                        width_value = (10 + 48 * (fin_count - 1)) / 1000.0
-
-                        records.append({
-                            "column": col,
-                            "wat_item": wat_item,
-                            "width_token": fin_token,
-                            "length_token": length_token,
-                            "width": width_value,
-                            "length": length_value,
-
-                            # UD1p2 等才是 Testkey；缺少時為 DEFAULT
-                            "testkey": testkey,
-                            "testkey_type": testkey,
-
-                            "drain": None,
-                            "device": device,
-                            "process_tag": process_tag,
-                            "fin_count": fin_count,
-                            "io_tag": io_tag,
-                        })
-                        continue
-
-            # -------------------------------------------------
-            # 原本的 W/L 格式
-            # -------------------------------------------------
-            pattern = re.compile(
-                r"^(?P<wat_item>.+)_"
-                r"(?P<width>(?:\d+(?:[p.]\d+)?|p\d+))_"
-                r"(?P<length>(?:\d+(?:[p.]\d+)?|p\d+))_"
-                r"(?P<testkey>[A-Za-z][A-Za-z0-9]*)_"
-                r"(?P<drain>D\d+)_"
-                r"(?P<device>[^_]+)"
-                r"(?:_(?P<testkey_type>[^_]+))?$",
-                flags=re.IGNORECASE,
-            )
-
-            match = pattern.fullmatch(col_text)
-            if not match:
-                continue
-
-            info = match.groupdict()
-            width_value = self._wl_token_to_float(info["width"])
-            length_value = self._wl_token_to_float(info["length"])
-
-            if pd.isna(width_value) or pd.isna(length_value):
-                continue
-
-            records.append({
-                "column": col,
-                "wat_item": info["wat_item"],
-                "width_token": info["width"],
-                "length_token": info["length"],
-                "width": width_value,
-                "length": length_value,
-                "testkey": info["testkey"],
-                "drain": info["drain"],
-                "device": info["device"],
-                "testkey_type": info["testkey_type"] or "DEFAULT",
-                "process_tag": None,
-                "fin_count": np.nan,
-                "io_tag": None,
-            })
-
-        return pd.DataFrame(records, columns=metadata_columns)
+        return parse_no_fin_wl_columns(self.df_output.columns)
 
     def _plot_no_fin_wl_window(
         self,
@@ -220,6 +601,42 @@ class WLTrendMixin:
         if metadata_df is None or metadata_df.empty:
             messagebox.showerror("錯誤", "找不到可用的無 Fin W/L 欄位。")
             return
+
+        # -------------------------------------------------
+        # 預先準備 metadata 檢視欄位
+        #
+        # 舊版在每次 refresh / redraw / subplot 都會重做
+        # `.astype(str)`、`.astype(float)`、`np.isclose(...)`；
+        # 這裡一次算好，之後只剩純比較。
+        # -------------------------------------------------
+        metadata_view = prepare_no_fin_metadata_view(metadata_df)
+
+        # 同一個視窗期間可重用的快取
+        item_frame_cache = {}
+        geometry_cache = {}
+        median_cache = {}
+        plot_cache = None
+
+        def get_filtered_metadata(selected_device, selected_type):
+            return metadata_view[
+                (metadata_view["_key_device"] == selected_device)
+                & (metadata_view["_key_type"] == selected_type)
+            ]
+
+        def get_plot_cache():
+            """
+            df 換掉（reload 資料）時自動重建快取。
+            """
+            nonlocal plot_cache
+
+            if plot_cache is None or plot_cache.df is not self.df_output:
+                plot_cache = WLPlotCache(
+                    self.df_output,
+                    hue_col,
+                    hue_order,
+                )
+
+            return plot_cache
 
         def get_default_items(device_name, available_items=None):
             device_text = str(device_name).strip().upper()
@@ -260,41 +677,8 @@ class WLTrendMixin:
             ]
 
         # -------------------------------------------------
-        # Target_X 解析
+        # Target_X 解析：改用模組層的 parse_target_x()
         # -------------------------------------------------
-        def parse_target_x(value):
-            if pd.isna(value):
-                return [np.nan, np.nan, np.nan]
-
-            if isinstance(value, (list, tuple, np.ndarray)):
-                if len(value) >= 3:
-                    try:
-                        return [
-                            float(value[0]),
-                            float(value[1]),
-                            float(value[2])
-                        ]
-                    except (TypeError, ValueError):
-                        return [np.nan, np.nan, np.nan]
-
-            text = str(value)
-
-            for ch in ["[", "]", "(", ")", "{", "}"]:
-                text = text.replace(ch, "")
-
-            parts = text.split(",")
-
-            if len(parts) < 3:
-                return [np.nan, np.nan, np.nan]
-
-            try:
-                return [
-                    float(parts[0].strip()),
-                    float(parts[1].strip()),
-                    float(parts[2].strip())
-                ]
-            except (TypeError, ValueError):
-                return [np.nan, np.nan, np.nan]
         spec_table = None
         spec_positions = {}
         spec_result_cache = {}
@@ -304,32 +688,10 @@ class WLTrendMixin:
             nonlocal spec_positions
             nonlocal spec_result_cache
 
-            spec_table = None
-            spec_positions = {}
             spec_result_cache = {}
 
-            settings = self.settings_df
-
-            if settings is None or settings.empty:
-                return
-
-            if not {"x_col", "Target_X"}.issubset(settings.columns):
-                return
-
-            # 只保留 Spec 查詢所需欄位
-            columns = ["x_col", "Target_X"]
-
-            if "Category" in settings.columns:
-                columns.append("Category")
-
-            spec_table = settings.loc[:, columns].copy()
-            spec_table["x_col"] = spec_table["x_col"].astype(str)
-
-            # indices 回傳各 x_col 對應的整數列位置
-            spec_positions = spec_table.groupby(
-                "x_col",
-                sort=False,
-            ).indices
+            # 只保留 Spec 查詢所需欄位 + x_col -> 列位置對應
+            spec_table, spec_positions = build_spec_lookup(self.settings_df)
 
         # -------------------------------------------------
         # 根據原始欄位名稱取得 Spec
@@ -411,7 +773,7 @@ class WLTrendMixin:
         )
 
         device_values = sorted(
-            metadata_df["device"]
+            metadata_view["device"]
             .dropna()
             .astype(str)
             .unique()
@@ -687,8 +1049,8 @@ class WLTrendMixin:
         def refresh_testkey_types(event=None):
             selected_device = device_var.get()
 
-            filtered = metadata_df[
-                metadata_df["device"].astype(str) == selected_device
+            filtered = metadata_view[
+                metadata_view["_key_device"] == selected_device
             ]
 
             type_values = sorted(
@@ -759,27 +1121,19 @@ class WLTrendMixin:
             selected_device = device_var.get()
             selected_type = testkey_type_var.get()
 
-            filtered = metadata_df[
-                (metadata_df["device"].astype(str) == selected_device) &
-                (
-                    metadata_df["testkey_type"].astype(str)
-                    == selected_type
-                )
-            ].copy()
+            filtered = get_filtered_metadata(selected_device, selected_type)
 
             widths = sorted(
-                filtered["width"]
+                filtered["_num_width"]
                 .dropna()
-                .astype(float)
                 .unique()
                 .tolist(),
                 reverse=True
             )
 
             lengths = sorted(
-                filtered["length"]
+                filtered["_num_length"]
                 .dropna()
-                .astype(float)
                 .unique()
                 .tolist(),
                 reverse=True
@@ -892,19 +1246,11 @@ class WLTrendMixin:
                 for index in wat_listbox.curselection()
             }
 
-            filtered = metadata_df[
-                (metadata_df["device"].astype(str) == selected_device) &
-                (
-                    metadata_df["testkey_type"].astype(str)
-                    == selected_type
-                )
-            ].copy()
+            filtered = get_filtered_metadata(selected_device, selected_type)
 
             items = sorted(
-                filtered["wat_item"]
+                filtered["_key_item"]
                 .dropna()
-                .astype(str)
-                .str.strip()
                 .unique()
                 .tolist(),
                 key=str.upper
@@ -1083,63 +1429,24 @@ class WLTrendMixin:
             command=clear_all_items
         ).pack(pady=2)
 
-        def normalize_wat_current(values, wat_item, width):
-            """
-            根據 WAT item 做 Width normalization。
+        # normalize_wat_current 已移到模組層（WLPlotCache.group_median 使用），
+        # 這裡不再重複定義。
 
-            假設：
-                原始電流單位為 A
-                Width 單位為 um
-
-            ID*：
-                A / um -> uA/um
-                value / width * 1e6
-
-            IOF*：
-                A / um -> pA/um
-                value / width * 1e12
-
-            其他參數：
-                不做 normalization
-            """
-            item_upper = str(wat_item).strip().upper()
-
-            try:
-                width = float(width)
-            except (TypeError, ValueError):
-                return values
-
-            if not np.isfinite(width) or width <= 0:
-                return values
-
-            # IOF 必須在 ID 前面判斷
-            if item_upper.startswith("IOF"):
-                return values / width * 1e12
-
-            if item_upper.startswith("ID"):
-                return values / width * 1e6
-
-            return values
-        # 僅供本次 redraw 使用，每次重繪會重新建立，避免讀到舊資料
-        plot_values = np.empty((0, 0), dtype=float)
-        plot_column_positions = {}
-        plot_group_positions = {}
-
+        # -------------------------------------------------
+        # 本次要用的欄位（只做元数据处理，數值轉換交給 WLPlotCache）
+        # -------------------------------------------------
         def prepare_plot_data(
             filtered_metadata,
             selected_items,
             fixed_field,
             fixed_value,
         ):
-            nonlocal plot_values
-            nonlocal plot_column_positions
-            nonlocal plot_group_positions
-
-            # 只保留本次會畫到的 WAT item 與 geometry
             selected_metadata = filtered_metadata.loc[
-                filtered_metadata["wat_item"].astype(str).isin(selected_items)
+                filtered_metadata["_key_item"].isin(list(selected_items))
                 & np.isclose(
-                    filtered_metadata[fixed_field].astype(float),
+                    filtered_metadata[
+                        "_num_length" if fixed_field == "length" else "_num_width"
+                    ].to_numpy(dtype=float),
                     float(fixed_value),
                 )
             ]
@@ -1150,109 +1457,273 @@ class WLTrendMixin:
                 if column in self.df_output.columns
             ))
 
-            # 每次 redraw 只轉換一次，而且不處理無關欄位
-            numeric_df = self.df_output.loc[:, columns].apply(
-                pd.to_numeric,
-                errors="coerce",
-            )
-
-            # 重複欄名會讓名稱→位置的對應不明確，明確提示
-            if not numeric_df.columns.is_unique:
-                raise ValueError(
-                    "本次繪圖欄位包含重複名稱，請先確認 df_output 的重複欄位。"
-                )
-
-            plot_values = numeric_df.to_numpy(
-                dtype=float,
-                na_value=np.nan,
-            )
-
-            plot_column_positions = {
-                column: index
-                for index, column in enumerate(numeric_df.columns)
-            }
-
-            # 群組條件只計算一次，不再反覆切整張 DataFrame
-            hue_series = self.df_output[hue_col]
-
-            plot_group_positions = {}
-
-            for hue_value in hue_order:
-                mask = (
-                    hue_series.eq(hue_value)
-                    .fillna(False)
-                    .to_numpy(dtype=bool)
-                )
-
-                plot_group_positions[hue_value] = np.flatnonzero(mask)
-
             print(
                 f"[No-Fin] 本次數值資料："
-                f"{plot_values.shape[0]} 列 × "
-                f"{plot_values.shape[1]} 欄"
+                f"{len(self.df_output)} 列 × "
+                f"{len(columns)} 欄"
             )
 
+            return columns
+
         # -------------------------------------------------
-        # 計算某一群組、某一組欄位的 median
+        # geometry 分組
+        #
+        # 同一組 (Device, Type, WAT item, 固定條件, X 軸) 只算一次，
+        # 之後每次重繪直接重用，不再做 astype / isclose / copy。
         # -------------------------------------------------
-        def calculate_group_median(
-            column_names,
-            hue_value,
+        def get_geometry_groups(
+            filtered_metadata,
+            selected_device,
+            selected_type,
             wat_item,
-            width,
-            use_leakage_log=False,
+            x_axis_field,
+            fixed_field,
+            fixed_value,
         ):
-            row_positions = plot_group_positions.get(hue_value)
+            """
+            回傳 (status, x_values, groups, specs)
 
-            if row_positions is None or row_positions.size == 0:
-                return np.nan
+            status:
+                "ok"         -> 有資料
+                "no_item"    -> 這個 Device 沒有這個 WAT item
+                "no_geometry"-> 固定 Width/Length 沒有符合的列
+                "no_x"       -> X 軸數值全部無效
+            """
+            key = (
+                selected_device,
+                selected_type,
+                wat_item,
+                x_axis_field,
+                fixed_field,
+                float(fixed_value),
+            )
 
-            column_positions = [
-                plot_column_positions[column]
-                for column in column_names
-                if column in plot_column_positions
+            cached = geometry_cache.get(key)
+
+            if cached is not None:
+                return cached
+
+            item_key = str(wat_item).strip()
+            item_cache_key = (selected_device, selected_type, item_key)
+            item_frame = item_frame_cache.get(item_cache_key)
+
+            if item_frame is None:
+                item_frame = filtered_metadata[
+                    filtered_metadata["_key_item"] == item_key
+                ]
+                item_frame_cache[item_cache_key] = item_frame
+
+            if item_frame.empty:
+                result = ("no_item", [], [], [])
+                geometry_cache[key] = result
+                return result
+
+            fixed_name = (
+                "_num_length" if fixed_field == "length" else "_num_width"
+            )
+            fixed_array = item_frame[fixed_name].to_numpy(dtype=float)
+
+            selected_frame = item_frame[
+                np.isclose(fixed_array, float(fixed_value))
             ]
 
-            if not column_positions:
-                return np.nan
+            if selected_frame.empty:
+                result = ("no_geometry", [], [], [])
+                geometry_cache[key] = result
+                return result
 
-            # 只取目前群組、目前 geometry 的相關資料
-            values = plot_values[
-                np.ix_(row_positions, column_positions)
-            ].ravel()
+            x_name = "_num_length" if x_axis_field == "length" else "_num_width"
+            x_array = selected_frame[x_name].to_numpy(dtype=float)
+            width_array = selected_frame["width"].to_numpy(dtype=float)
+            column_values = selected_frame["column"].tolist()
 
-            values = values[np.isfinite(values)]
+            finite_mask = np.isfinite(x_array)
 
-            if values.size == 0:
-                return np.nan
-            if (
-                use_leakage_log
-                and str(wat_item).strip().upper().startswith("IOF")
-            ):
-                values = np.abs(values)
-                values = values[values > 0]  # Log Y 無法繪製 0
+            if not finite_mask.any():
+                result = ("no_x", [], [], [])
+                geometry_cache[key] = result
+                return result
 
-            # 保留原本 normalization 的計算順序
-            values = normalize_wat_current(
-                values=values,
-                wat_item=wat_item,
-                width=width,
+            # X 座標分組：原本每個 X 點都要對整批欄位做一次 np.isclose，
+            # 這裡改成先對 unique 值排序，再把「is_close 視為同一點」的值合併。
+            unique_sorted = np.unique(x_array[finite_mask])
+            clusters = []
+
+            for x_value in unique_sorted:
+                if clusters and np.isclose(x_value, clusters[-1][0]):
+                    clusters[-1][1].append(float(x_value))
+                else:
+                    clusters.append((float(x_value), [float(x_value)]))
+
+            value_to_cluster = {}
+
+            for cluster_index, (_, members) in enumerate(clusters):
+                for value in members:
+                    value_to_cluster[value] = cluster_index
+
+            group_columns = [[] for _ in clusters]
+            group_widths = [np.nan] * len(clusters)
+
+            for row_index in range(len(column_values)):
+                x_value = x_array[row_index]
+
+                if not np.isfinite(x_value):
+                    continue
+
+                cluster_index = value_to_cluster.get(float(x_value))
+
+                if cluster_index is None:
+                    continue
+
+                # 第一筆列的 width 作為該 geometry 的 normalization 用 Width
+                # （與舊版 x_rows.iloc[0]["width"] 相同）
+                if not group_columns[cluster_index]:
+                    group_widths[cluster_index] = float(width_array[row_index])
+
+                group_columns[cluster_index].append(column_values[row_index])
+
+            x_values = [cluster[0] for cluster in clusters]
+            groups = []
+            specs = []
+
+            for cluster_index, x_value in enumerate(x_values):
+                columns = tuple(group_columns[cluster_index])
+
+                groups.append({
+                    "x_value": x_value,
+                    "width": group_widths[cluster_index],
+                    "columns": columns,
+                })
+
+                # Model Target 已經是 uA/um 或 pA/um，
+                # 所以 Target_X 不需要再做 normalization
+                specs.append(get_spec_values(columns))
+
+            result = ("ok", x_values, groups, specs)
+            geometry_cache[key] = result
+            return result
+
+        # -------------------------------------------------
+        # 某一群組、某一組欄位的 median（結果會快取）
+        # -------------------------------------------------
+        def get_group_medians(
+            groups,
+            selected_device,
+            selected_type,
+            wat_item,
+            x_axis_field,
+            fixed_field,
+            fixed_value,
+            use_leakage_log,
+        ):
+            key = (
+                selected_device,
+                selected_type,
+                wat_item,
+                x_axis_field,
+                fixed_field,
+                float(fixed_value),
+                bool(use_leakage_log),
             )
 
-            values = np.asarray(values, dtype=float)
-            values = values[np.isfinite(values)]
+            cached = median_cache.get(key)
 
-            if values.size == 0:
-                return np.nan
+            if cached is not None:
+                return cached
 
-            return float(np.median(values))
+            plot_data = get_plot_cache()
+            medians = {}
+
+            for hue_value in hue_order:
+                values = []
+
+                for geometry_info in groups:
+                    values.append(
+                        plot_data.group_median(
+                            column_names=geometry_info["columns"],
+                            hue_value=hue_value,
+                            wat_item=wat_item,
+                            width=geometry_info["width"],
+                            use_leakage_log=use_leakage_log,
+                        )
+                    )
+
+                medians[hue_value] = values
+
+            median_cache[key] = medians
+            return medians
+
+        # -------------------------------------------------
+        # subplot / artist 重用
+        #
+        # 舊版每次重繪都 fig.clear() + fig.subplots()，
+        # 等於把所有 Axes、刻度、Legend 的 artist 全部重建。
+        # grid 形狀沒變時，我們沿用同一組 Axes 與 Line2D，
+        # 只更新資料與必要的樣式。
+        # -------------------------------------------------
+        grid_state = {"shape": None, "axes": [], "slots": []}
+
+        def new_slot(ax):
+            return {
+                "ax": ax,
+                "spec_lines": None,
+                "hue_lines": None,
+                "legend": None,
+                "legend_key": None,
+                "content_key": None,
+            }
+
+        def reset_axis_for_message(ax, slot):
+            """
+            提示文字用的 Axes 需要跟「全新 Axes」一樣：
+            linear scale、沒有線段/Legend、標籤與刻度回到預設。
+            """
+            ax.clear()
+            clear_slot_artists(ax, slot)
+
+        def clear_slot_artists(ax, slot):
+            for line in list(ax.lines):
+                line.remove()
+
+            if ax.get_legend() is not None:
+                ax.legend_.remove()
+
+            slot["spec_lines"] = None
+            slot["hue_lines"] = None
+            slot["legend"] = None
+            slot["legend_key"] = None
+            slot["content_key"] = None
+
+        def ensure_grid(rows, cols):
+            shape = (rows, cols)
+
+            if grid_state["shape"] == shape:
+                return grid_state["axes"], grid_state["slots"], True
+
+            fig.clear()
+
+            axes_grid = fig.subplots(
+                rows,
+                cols,
+                squeeze=False,
+            )
+            axes_list = list(axes_grid.ravel())
+
+            grid_state["shape"] = shape
+            grid_state["axes"] = axes_list
+            grid_state["slots"] = [new_slot(ax) for ax in axes_list]
+
+            return axes_list, grid_state["slots"], False
 
         # -------------------------------------------------
         # 畫單一 WAT item
         # -------------------------------------------------
         def draw_item_subplot(
             ax,
+            slot,
             filtered_metadata,
+            selected_device,
+            selected_type,
             wat_item,
             x_axis_field,
             fixed_field,
@@ -1274,26 +1745,32 @@ class WLTrendMixin:
             fixed_field:
                 "length" 或 "width"
             """
+            status, x_values, x_geometry_groups, specs = get_geometry_groups(
+                filtered_metadata=filtered_metadata,
+                selected_device=selected_device,
+                selected_type=selected_type,
+                wat_item=wat_item,
+                x_axis_field=x_axis_field,
+                fixed_field=fixed_field,
+                fixed_value=fixed_value,
+            )
 
-            item_metadata = filtered_metadata[
-                filtered_metadata["wat_item"].astype(str) == wat_item
-            ].copy()
+            # -------------------------------------------------
+            # 這個 Device 沒有這個 WAT item / X 軸數值無效
+            # -------------------------------------------------
+            if status == "no_item" or status == "no_x":
+                if not ax.get_visible():
+                    return
 
-            if item_metadata.empty:
+                clear_slot_artists(ax, slot)
                 ax.set_visible(False)
                 return
 
             # -------------------------------------------------
-            # 固定指定的 Width 或 Length
+            # 固定 Width / Length 沒有資料：顯示提示文字
             # -------------------------------------------------
-            item_metadata = item_metadata[
-                np.isclose(
-                    item_metadata[fixed_field].astype(float),
-                    float(fixed_value)
-                )
-            ].copy()
-
-            if item_metadata.empty:
+            if status == "no_geometry":
+                reset_axis_for_message(ax, slot)
                 ax.text(
                     0.5,
                     0.5,
@@ -1306,120 +1783,94 @@ class WLTrendMixin:
                     va="center"
                 )
                 ax.set_title(wat_item)
+
+                # 舊版在 redraw 結尾的 for 迴圈也會把這顆 Axes 設成 log X
+                # （空軸範圍 (0, 1) 時不會改 locator），這裡維持同樣結果
+                if ax.get_xscale() != "log":
+                    ax.set_xscale("log")
+
                 return
 
-            # -------------------------------------------------
-            # 取得 X 軸數值
-            # -------------------------------------------------
-            x_values = sorted(
-                item_metadata[x_axis_field]
-                .dropna()
-                .astype(float)
-                .unique()
-                .tolist()
-            )
+            ax.set_visible(True)
 
-            if not x_values:
-                ax.set_visible(False)
-                return
-
-            # 每個 X 座標對應到哪些原始欄位
-            x_geometry_groups = []
-
-            spec_low = []
-            spec_target = []
-            spec_high = []
-
-            for x_value in x_values:
-                x_rows = item_metadata[
-                    np.isclose(
-                        item_metadata[x_axis_field].astype(float),
-                        float(x_value)
-                    )
-                ].copy()
-
-                columns = x_rows["column"].tolist()
-
-                if x_rows.empty:
-                    geometry_width = np.nan
-                else:
-                    # 不論 X 軸是 Width 或 Length，都直接從 metadata
-                    # 取得這一組 geometry 真正的 Width
-                    geometry_width = float(
-                        x_rows.iloc[0]["width"]
-                    )
-
-                x_geometry_groups.append({
-                    "x_value": float(x_value),
-                    "width": geometry_width,
-                    "columns": columns,
-                })
-
-                # Model Target 已經是 uA/um 或 pA/um，
-                # 所以 Target_X 不需要再做 normalization
-                low, target, high = get_spec_values(columns)
-
-                spec_low.append(low)
-                spec_target.append(target)
-                spec_high.append(high)
+            spec_low = [spec[0] for spec in specs]
+            spec_target = [spec[1] for spec in specs]
+            spec_high = [spec[2] for spec in specs]
 
             # -------------------------------------------------
             # 畫 Spec
+            #
+            # 同一張 subplot 的 Line2D 會重複使用，
+            # 之後的重繪只有 set_data，不再重新建立 artist。
             # -------------------------------------------------
-            if not all(pd.isna(value) for value in spec_low):
-                ax.plot(
-                    x_values,
-                    spec_low,
-                    color="black",
-                    linestyle="-",
-                    linewidth=1.2,
-                    alpha=0.8,
-                    zorder=1
-                )
+            show_low = not all(pd.isna(value) for value in spec_low)
+            show_target = not all(pd.isna(value) for value in spec_target)
+            show_high = not all(pd.isna(value) for value in spec_high)
 
-            if not all(pd.isna(value) for value in spec_target):
-                ax.plot(
-                    x_values,
-                    spec_target,
-                    color="black",
-                    linestyle="-",
-                    linewidth=1.5,
-                    alpha=0.8,
-                    zorder=1
-                )
+            medians_by_hue = get_group_medians(
+                groups=x_geometry_groups,
+                selected_device=selected_device,
+                selected_type=selected_type,
+                wat_item=wat_item,
+                x_axis_field=x_axis_field,
+                fixed_field=fixed_field,
+                fixed_value=fixed_value,
+                use_leakage_log=use_leakage_log,
+            )
 
-            if not all(pd.isna(value) for value in spec_high):
-                ax.plot(
-                    x_values,
-                    spec_high,
-                    color="black",
-                    linestyle="-",
-                    linewidth=1.2,
-                    alpha=0.8,
-                    zorder=1
-                )
+            # artist 結構（Spec 線的存在與群組順序）沒有變化時才重用
+            content_key = (
+                show_low,
+                show_target,
+                show_high,
+                tuple(hue_order),
+            )
+
+            if slot["content_key"] != content_key:
+                clear_slot_artists(ax, slot)
+
+            spec_definitions = (
+                (show_low, spec_low, 1.2),
+                (show_target, spec_target, 1.5),
+                (show_high, spec_high, 1.2),
+            )
+
+            spec_lines = slot["spec_lines"]
+
+            if spec_lines is None:
+                spec_lines = [None, None, None]
+
+                for index, (visible, spec_values, line_width) in enumerate(spec_definitions):
+                    if not visible:
+                        continue
+
+                    line, = ax.plot(
+                        x_values,
+                        spec_values,
+                        color="black",
+                        linestyle="-",
+                        linewidth=line_width,
+                        alpha=0.8,
+                        zorder=1
+                    )
+                    spec_lines[index] = line
+
+                slot["spec_lines"] = spec_lines
+
+            else:
+                for index, (_, spec_values, _) in enumerate(spec_definitions):
+                    line = spec_lines[index]
+
+                    if line is not None:
+                        line.set_data(x_values, spec_values)
 
             # -------------------------------------------------
             # 畫各 GroupName
             # -------------------------------------------------
+            plot_payload = {}
+
             for hue_value in hue_order:
-                medians = []
-
-                for geometry_info in x_geometry_groups:
-                    median_value = calculate_group_median(
-                        column_names=geometry_info["columns"],
-                        hue_value=hue_value,
-                        wat_item=wat_item,
-                        width=geometry_info["width"],
-                        use_leakage_log=use_leakage_log,
-                    )
-
-                    medians.append(median_value)
-
-                color = color_dict.get(
-                    hue_value,
-                    "tab:blue"
-                )
+                medians = medians_by_hue[hue_value]
 
                 if force_line:
                     valid_indexes = [
@@ -1428,31 +1879,40 @@ class WLTrendMixin:
                         if not pd.isna(value)
                     ]
 
-                    valid_x = [
+                    plot_x = [
                         x_values[index]
                         for index in valid_indexes
                     ]
 
-                    valid_y = [
+                    plot_y = [
                         medians[index]
                         for index in valid_indexes
                     ]
 
-                    ax.plot(
-                        valid_x,
-                        valid_y,
-                        marker="o",
-                        color=color,
-                        linewidth=1,
-                        markersize=marker_size,
-                        label=str(hue_value),
-                        zorder=5
-                    )
-
                 else:
-                    ax.plot(
-                        x_values,
-                        medians,
+                    plot_x = x_values
+                    plot_y = medians
+
+                plot_payload[hue_value] = (
+                    plot_x,
+                    plot_y,
+                    color_dict.get(
+                        hue_value,
+                        "tab:blue"
+                    ),
+                )
+
+            hue_lines = slot["hue_lines"]
+
+            if hue_lines is None:
+                hue_lines = {}
+
+                for hue_value in hue_order:
+                    plot_x, plot_y, color = plot_payload[hue_value]
+
+                    line, = ax.plot(
+                        plot_x,
+                        plot_y,
                         marker="o",
                         color=color,
                         linewidth=1,
@@ -1460,6 +1920,20 @@ class WLTrendMixin:
                         label=str(hue_value),
                         zorder=5
                     )
+                    hue_lines[hue_value] = line
+
+                slot["hue_lines"] = hue_lines
+
+            else:
+                for hue_value in hue_order:
+                    plot_x, plot_y, color = plot_payload[hue_value]
+                    line = hue_lines[hue_value]
+
+                    line.set_data(plot_x, plot_y)
+                    line.set_color(color)
+                    line.set_markersize(marker_size)
+
+            slot["content_key"] = content_key
 
             # -------------------------------------------------
             # X 軸標題及刻度
@@ -1498,14 +1972,21 @@ class WLTrendMixin:
             # X 軸固定使用 Log Scale
             # 範圍固定為 0.1 ～ 10
             # 主要刻度只顯示 0.1、1、10
+            #
+            # 舊版這裡把 set_xscale 叫了 3 次（其中兩次在 redraw 尾巴的
+            # for 迴圈），每次都會重建 scale / locator / formatter；
+            # 現在只設定一次，並直接放上位在最後才會生效的 decade 刻度。
             # -------------------------------------------------
-            ax.set_xscale("log")
+            if ax.get_xscale() != "log":
+                ax.set_xscale("log")
 
             positive_x = [
                 float(value)
                 for value in x_values
                 if np.isfinite(value) and float(value) > 0
             ]
+
+            xlim_positive = False
 
             if positive_x:
                 data_min = min(positive_x)
@@ -1521,14 +2002,31 @@ class WLTrendMixin:
                     )
 
                 ax.set_xlim(lower, upper)
+                xlim_positive = True
 
             # 主要刻度只使用 10 的整數次方；次要刻度不顯示文字
-            ax.xaxis.set_major_locator(
-                LogLocator(base=10.0, subs=(1.0,))
-            )
+            if xlim_positive:
+                xmin, xmax = ax.get_xlim()
+
+                first_exp = math.ceil(math.log10(xmin))
+                last_exp = math.floor(math.log10(xmax))
+
+                decade_ticks = [
+                    10.0 ** exponent
+                    for exponent in range(first_exp, last_exp + 1)
+                ]
+
+                ax.xaxis.set_major_locator(FixedLocator(decade_ticks))
+
+            else:
+                ax.xaxis.set_major_locator(
+                    LogLocator(base=10.0, subs=(1.0,))
+                )
+
             ax.xaxis.set_major_formatter(
                 LogFormatterMathtext(base=10.0, labelOnlyBase=True)
             )
+            ax.xaxis.set_minor_locator(NullLocator())
             ax.xaxis.set_minor_formatter(NullFormatter())
 
             ax.tick_params(
@@ -1557,20 +2055,27 @@ class WLTrendMixin:
             # -------------------------------------------------
             upper_item = wat_item.upper()
 
-            if (
-                use_leakage_log and
-                (
-                    upper_item.startswith("IOF")
-                )
-            ):
-                ax.set_yscale("log")
+            want_log_y = bool(use_leakage_log and upper_item.startswith("IOF"))
+
+            if want_log_y:
+                if ax.get_yscale() != "log":
+                    ax.set_yscale("log")
+
+            elif ax.get_yscale() != "linear":
+                # 重繪沿用同一個 Axes 時，要還原成與舊版「全新 Axes」一樣的線性軸
+                ax.set_yscale("linear")
+
+            # 線段資料更新過，Y 軸範圍要在正確的 scale 下重算
+            # （X 軸範圍已經明確設定，scalex=False 不會動它）
+            ax.relim(visible_only=True)
+            ax.autoscale_view(scalex=False)
 
             ax.grid(
                 True,
                 linestyle="--",
                 alpha=0.6
             )
-            ax.set_xscale("log")
+
             # -------------------------------------------------
             # Legend 和標題
             # -------------------------------------------------
@@ -1602,23 +2107,43 @@ class WLTrendMixin:
             )
 
             if group_count > 0:
-                ax.legend(
-                    fontsize=max(5, legend_fontsize),
-                    loc="lower center",
-                    bbox_to_anchor=(0.5, 1.005),
-                    ncol=ncols,
-
-                    # 縮小 Legend 內外留白
-                    borderaxespad=0.0,
-                    borderpad=0.15,
-                    labelspacing=0.15,
-                    columnspacing=0.6,
-                    handlelength=1.2,
-                    handletextpad=0.25,
-
-                    # 不顯示 Legend 外框，可節省視覺空間
-                    frameon=False
+                # Legend 的 handle 是建立當下複製線段樣式的，
+                # 所以只有在群組順序/顏色/點大小/字體/欄數改變時才重建。
+                legend_key = (
+                    tuple(str(value) for value in hue_order),
+                    tuple(
+                        str(color_dict.get(value, "tab:blue"))
+                        for value in hue_order
+                    ),
+                    int(marker_size),
+                    int(max(5, legend_fontsize)),
+                    int(ncols),
                 )
+
+                if slot["legend_key"] != legend_key or ax.get_legend() is None:
+                    if ax.get_legend() is not None:
+                        ax.legend_.remove()
+
+                    ax.legend(
+                        fontsize=max(5, legend_fontsize),
+                        loc="lower center",
+                        bbox_to_anchor=(0.5, 1.005),
+                        ncol=ncols,
+
+                        # 縮小 Legend 內外留白
+                        borderaxespad=0.0,
+                        borderpad=0.15,
+                        labelspacing=0.15,
+                        columnspacing=0.6,
+                        handlelength=1.2,
+                        handletextpad=0.25,
+
+                        # 不顯示 Legend 外框，可節省視覺空間
+                        frameon=False
+                    )
+
+                    slot["legend"] = ax.get_legend()
+                    slot["legend_key"] = legend_key
 
         # -------------------------------------------------
         # 重繪
@@ -1699,13 +2224,10 @@ class WLTrendMixin:
             selected_device = device_var.get()
             selected_type = testkey_type_var.get()
 
-            filtered_metadata = metadata_df[
-                (metadata_df["device"].astype(str) == selected_device) &
-                (
-                    metadata_df["testkey_type"].astype(str)
-                    == selected_type
-                )
-            ].copy()
+            filtered_metadata = get_filtered_metadata(
+                selected_device,
+                selected_type,
+            )
 
             def parse_optional_x_limit(var, label):
                 text = var.get().strip()
@@ -1771,18 +2293,16 @@ class WLTrendMixin:
             except Exception:
                 use_leakage_log = True
 
-            fig.clear()
-
             plot_count = len(selected_items)
             subplot_columns = min(3, plot_count)
             subplot_rows = math.ceil(
                 plot_count / subplot_columns
             )
 
-            axes = fig.subplots(
+            # grid 形狀沒變就沿用同一組 Axes / Line2D / Legend
+            flat_axes, slots, reused = ensure_grid(
                 subplot_rows,
                 subplot_columns,
-                squeeze=False
             )
 
             fig.suptitle(
@@ -1797,12 +2317,13 @@ class WLTrendMixin:
                 y=0.975
             )
 
-            flat_axes = axes.ravel()
-
             for index, wat_item in enumerate(selected_items):
                 draw_item_subplot(
                     ax=flat_axes[index],
+                    slot=slots[index],
                     filtered_metadata=filtered_metadata,
+                    selected_device=selected_device,
+                    selected_type=selected_type,
                     wat_item=wat_item,
 
                     # 新增的 Width / Length 參數
@@ -1822,7 +2343,9 @@ class WLTrendMixin:
 
             # 隱藏多餘 subplot
             for index in range(plot_count, len(flat_axes)):
-                flat_axes[index].set_visible(False)
+                if flat_axes[index].get_visible():
+                    clear_slot_artists(flat_axes[index], slots[index])
+                    flat_axes[index].set_visible(False)
 
             # 不使用 tight_layout，因為 tight_layout 會把放在座標軸上方的
             # Legend 一併計算，容易在 subplot 之間產生大量留白
@@ -1838,34 +2361,6 @@ class WLTrendMixin:
                 # subplot 上下間距
                 hspace=0.42
             )
-            # 最後統一強制 X 軸只顯示 10 的整數次方刻度
-            for ax in flat_axes[:plot_count]:
-                if not ax.get_visible():
-                    continue
-
-                ax.set_xscale("log")
-
-                xmin, xmax = ax.get_xlim()
-
-                if xmin <= 0 or xmax <= 0:
-                    continue
-
-                first_exp = math.ceil(math.log10(xmin))
-                last_exp = math.floor(math.log10(xmax))
-
-                decade_ticks = [
-                    10.0 ** exponent
-                    for exponent in range(first_exp, last_exp + 1)
-                ]
-
-                ax.xaxis.set_major_locator(FixedLocator(decade_ticks))
-                ax.xaxis.set_major_formatter(
-                    LogFormatterMathtext(base=10, labelOnlyBase=True)
-                )
-
-                # 不顯示其他次要刻度及其標籤
-                ax.xaxis.set_minor_locator(NullLocator())
-                ax.xaxis.set_minor_formatter(NullFormatter())
 
             canvas.draw_idle()
 
@@ -1993,7 +2488,12 @@ class WLTrendMixin:
         hue_order = self.plot_state.hue_order or list(dict.fromkeys(self.df_output[hue_col].dropna().tolist()))
         color_dict = self.plot_state.color_dict or {}
 
-        cmap = plt.cm.get_cmap("tab10").colors
+        try:
+            # matplotlib 3.7+ 建議用 colormaps；舊版仍保留 get_cmap 備援
+            cmap = matplotlib.colormaps["tab10"].colors
+        except Exception:
+            cmap = plt.cm.get_cmap("tab10").colors
+
         for i, val in enumerate(hue_order):
             if val not in color_dict:
                 color_dict[val] = cmap[i % len(cmap)]
@@ -2046,37 +2546,89 @@ class WLTrendMixin:
             "PMOS_RVT":  {"prefix": "Pfet", "Vts": "VtsP", "IDS": "IONDP", "IOF": "IOFDP", "suffix": "p7V_R",  "label": "RVT"},
         }
 
-        def parse_target_x(val):
-            if pd.isna(val):
-                return [np.nan, np.nan, np.nan]
-            if isinstance(val, str):
-                for ch in ["[", "]", "(", ")", "{", "}"]:
-                    val = val.replace(ch, "")
-                parts = val.split(",")
-                if len(parts) >= 3:
-                    try:
-                        return [float(p.strip()) for p in parts]
-                    except ValueError:
-                        pass
-            return [np.nan, np.nan, np.nan]
+        # -------------------------------------------------
+        # 舊版 Fin 分支的加速準備
+        #
+        # 舊版每個 X 點、每個群組都做
+        #     self.df_output[self.df_output[hue_col] == hue_val]
+        # 這是「整張表布林遮罩 + 整張表 copy」，
+        # 欄位多時（幾千欄 WAT）一次就是幾十 MB，
+        # 24 個點 x 群組數次下来會變成最主要的成本。
+        # 這裡改成：群組列位置算一次、欄位數值轉換一次、median 直接走 numpy。
+        # -------------------------------------------------
+        settings_for_spec = self.settings_df
+        spec_first_target = {}
+
+        if {"Category", "x_col", "Target_X"}.issubset(settings_for_spec.columns):
+            for category_value, x_value, target_value in zip(
+                settings_for_spec["Category"],
+                settings_for_spec["x_col"],
+                settings_for_spec["Target_X"],
+            ):
+                key = (category_value, x_value)
+
+                # 與舊版相同：取設定檔裡第一筆符合 Category + x_col 的 Target_X
+                if key not in spec_first_target:
+                    spec_first_target[key] = target_value
+
+        fin_cache = WLPlotCache(self.df_output, hue_col, hue_order)
+        fin_group_positions = fin_cache.group_positions()
+        fin_median_cache = {}
+        output_columns = self.df_output.columns
+
+        def fin_column_median(column, hue_value, norm_factor):
+            """與舊版 (pd.to_numeric(gdf[col], errors="coerce") * norm_factor).median() 相同。"""
+            cache_key = (column, hue_value, norm_factor)
+            cached = fin_median_cache.get(cache_key)
+
+            if cached is not None:
+                return cached
+
+            row_positions = fin_group_positions.get(hue_value)
+            values = fin_cache.column_array(column)
+
+            if values is None or row_positions is None or row_positions.size == 0:
+                result = np.nan
+
+            else:
+                values = values[row_positions] * norm_factor
+
+                # pandas 的 median 會跳過 NaN（含 0 * inf 產生的 NaN），
+                # 但不會跳過 inf，所以這裡只滤掉 NaN。
+                values = values[~np.isnan(values)]
+                result = float(np.median(values)) if values.size else np.nan
+
+            fin_median_cache[cache_key] = result
+            return result
 
         # 加入 scatter_size (點大小) 與 force_line (強制連線) 參數
         def draw_subplot(ax, x_values, x_strs, param_prefix, suffix, mode, title_name, leg_fs, leg_ncol, title_pad, scatter_size, force_line):
             spec_L, spec_T, spec_H = [], [], []
             target_category = "Thru-W/L_Fin" if mode == "Fin" else "Thru-W/L"
 
-            for x_str in x_strs:
+            # 每個 X 點的欄位名稱與 normalization 只由幾何決定，先算一次
+            point_columns = []
+            point_factors = []
+
+            for idx, x_str in enumerate(x_strs):
                 if mode == "L":
                     col = f"{param_prefix}_fin4_{x_str}_{suffix}"
+                    norm_factor = 1.0
                 else:
                     col = f"{param_prefix}_{x_str}_p016_{suffix}"
+                    fin_num = x_values[idx]
+                    if "ION" in param_prefix or "IOF" in param_prefix:
+                        norm_factor = ((10 + 48 * (fin_num - 1)) / 1000.0) / fin_num
+                    else:
+                        norm_factor = 1.0
 
-                spec_vals = [np.nan, np.nan, np.nan]
-                if "Category" in self.settings_df.columns and "x_col" in self.settings_df.columns:
-                    cond = (self.settings_df["Category"] == target_category) & (self.settings_df["x_col"] == col)
-                    spec_row = self.settings_df[cond]
-                    if not spec_row.empty and "Target_X" in spec_row.columns:
-                        spec_vals = parse_target_x(spec_row.iloc[0]["Target_X"])
+                point_columns.append(col)
+                point_factors.append(norm_factor)
+
+                spec_vals = parse_target_x(
+                    spec_first_target.get((target_category, col)),
+                    allow_sequence=False,
+                )
                 spec_L.append(spec_vals[0]); spec_T.append(spec_vals[1]); spec_H.append(spec_vals[2])
 
             ax.plot(x_values, spec_L, color="black", linestyle="-", linewidth=1.2, alpha=0.8, zorder=1)
@@ -2085,21 +2637,10 @@ class WLTrendMixin:
 
             for hue_val in hue_order:
                 medians = []
-                for idx, x_str in enumerate(x_strs):
-                    if mode == "L":
-                        col = f"{param_prefix}_fin4_{x_str}_{suffix}"
-                        norm_factor = 1.0
-                    else:
-                        col = f"{param_prefix}_{x_str}_p016_{suffix}"
-                        fin_num = x_values[idx]
-                        if "ION" in param_prefix or "IOF" in param_prefix:
-                            norm_factor = ((10 + 48 * (fin_num - 1)) / 1000.0) / fin_num
-                        else:
-                            norm_factor = 1.0
-                    if col in self.df_output.columns:
-                        gdf = self.df_output[self.df_output[hue_col] == hue_val]
-                        val = (pd.to_numeric(gdf[col], errors="coerce") * norm_factor).median()
-                        medians.append(val)
+
+                for column, norm_factor in zip(point_columns, point_factors):
+                    if column in output_columns:
+                        medians.append(fin_column_median(column, hue_val, norm_factor))
                     else:
                         medians.append(np.nan)
 
