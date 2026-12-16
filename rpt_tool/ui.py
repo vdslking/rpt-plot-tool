@@ -69,6 +69,13 @@ class UIMixin:
             tk.DoubleVar(value=2.0) for _ in self.corner_box_colors
         ]
 
+        # Reference group（分組呈現 + X/Y 軸減 reference median）
+        self.ref_group_enabled_var = tk.BooleanVar(value=False)
+        self.ref_x_enabled_var = tk.BooleanVar(value=False)
+        self.ref_y_enabled_var = tk.BooleanVar(value=False)
+        self.ref_x_group_var = tk.StringVar()
+        self.ref_y_group_var = tk.StringVar()
+
         self._prev_state = {"title": None, "param": None, "plot_type": None}
 
     def _build_ui(self):
@@ -251,6 +258,59 @@ class UIMixin:
         export_summary_btn = ttk.Button(reload_row, text="輸出 Summary", command=self.export_summary_ppt)
         export_summary_btn.pack(side=tk.LEFT)
         # =======================================
+
+        ref_btn_row = tk.Frame(control_frame)
+        ref_btn_row.pack(anchor="w", padx=5, pady=(0, 5), fill=tk.X)
+
+        ttk.Button(
+            ref_btn_row, text="Reference Group",
+            command=self.open_reference_group_window,
+        ).pack(side=tk.LEFT)
+        self.ref_summary_label = tk.Label(ref_btn_row, text="尚未設定", fg="gray")
+        self.ref_summary_label.pack(side=tk.LEFT, padx=(8, 0))
+
+        # ====== Reference group 呈現 / X、Y 軸減 median 控制 ======
+        ref_frame = tk.LabelFrame(control_frame, text="Reference Group", padx=5, pady=5)
+        ref_frame.pack(anchor="w", pady=(5, 0), fill=tk.X)
+
+        tk.Checkbutton(
+            ref_frame,
+            text="以 reference group 分組呈現",
+            variable=self.ref_group_enabled_var,
+            command=self.request_draw,
+        ).pack(anchor="w")
+
+        def on_ref_axis_toggle():
+            self.ref_x_combo.config(
+                state="readonly" if self.ref_x_enabled_var.get() else "disabled")
+            self.ref_y_combo.config(
+                state="readonly" if self.ref_y_enabled_var.get() else "disabled")
+            self.request_draw()
+
+        ref_x_row = tk.Frame(ref_frame)
+        ref_x_row.pack(anchor="w", fill=tk.X)
+        tk.Checkbutton(
+            ref_x_row, text="X 軸減 median",
+            variable=self.ref_x_enabled_var, command=on_ref_axis_toggle,
+        ).pack(side=tk.LEFT)
+        self.ref_x_combo = ttk.Combobox(
+            ref_x_row, textvariable=self.ref_x_group_var,
+            values=[], state="disabled", width=18)
+        self.ref_x_combo.pack(side=tk.LEFT, padx=(6, 0))
+        self.ref_x_combo.bind("<<ComboboxSelected>>", lambda e: self.request_draw())
+
+        ref_y_row = tk.Frame(ref_frame)
+        ref_y_row.pack(anchor="w", fill=tk.X)
+        tk.Checkbutton(
+            ref_y_row, text="Y 軸減 median",
+            variable=self.ref_y_enabled_var, command=on_ref_axis_toggle,
+        ).pack(side=tk.LEFT)
+        self.ref_y_combo = ttk.Combobox(
+            ref_y_row, textvariable=self.ref_y_group_var,
+            values=[], state="disabled", width=18)
+        self.ref_y_combo.pack(side=tk.LEFT, padx=(6, 0))
+        self.ref_y_combo.bind("<<ComboboxSelected>>", lambda e: self.request_draw())
+        # ===========================================================
 
         tk.Label(control_frame, text="Plot Type:").pack(anchor="w", pady=(10, 0))
         rbf = tk.Frame(control_frame)

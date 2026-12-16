@@ -34,11 +34,12 @@ from .core_fixes import (
 )
 from .mm_plot import MMPlotMixin
 from .cap_analysis import CAPAnalysisMixin
+from .reference_group import ReferenceMixin
 
 
 class PlotApp(UIMixin, DataMixin, ScatterMixin, DistributionMixin, WaferMixin, KChartMixin,
               WLTrendMixin, DeviceChartMixin, ExportMixin,
-              WellIsolationMixin, MMPlotMixin, CAPAnalysisMixin):
+              WellIsolationMixin, MMPlotMixin, CAPAnalysisMixin, ReferenceMixin):
     def __init__(self, root: tk.Tk, df_output: pd.DataFrame, settings_df: pd.DataFrame,
                  spec_df: pd.DataFrame, expanded_group_df: pd.DataFrame):
         self.root = root
@@ -216,6 +217,9 @@ class PlotApp(UIMixin, DataMixin, ScatterMixin, DistributionMixin, WaferMixin, K
                 # 套用暫時刪除（框選 + Del）
                 filtered = self._apply_temp_deletions(filtered, title)
 
+                # 套用 reference group：分組呈現 + X/Y 軸減 reference median
+                filtered, ref_hue_col = self._apply_reference_group(filtered)
+
                 (
                     stats_rows,
                     hue_col,
@@ -226,6 +230,7 @@ class PlotApp(UIMixin, DataMixin, ScatterMixin, DistributionMixin, WaferMixin, K
                     self.ax,
                     filtered,
                     setting,
+                    hue_col_override=ref_hue_col,
                 )
 
                 # 記錄目前畫面上的 scatter 資料，供框選刪除判斷使用

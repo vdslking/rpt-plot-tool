@@ -295,7 +295,8 @@ class ScatterMixin:
         self.deleted_count_label.config(text=text, fg=color)
 
     def _scatter_stats_and_plot(
-        self, ax: plt.Axes, df_merged: pd.DataFrame, setting: Setting
+        self, ax: plt.Axes, df_merged: pd.DataFrame, setting: Setting,
+        hue_col_override: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], str, List[Any], Dict[Any, Any], pd.DataFrame]:
         title = setting.title
         xlabel = setting.xlabel
@@ -318,12 +319,18 @@ class ScatterMixin:
 
         # 根據 GUI 設定決定使用原本 GroupName，
         # 或使用 GroupName-center / GroupName-edge
-        dfp, hue_col, hue_order = self._apply_radius_grouping(
-            dfp,
-            base_hue_col="GroupName"
-        )
+        if hue_col_override and hue_col_override in dfp.columns:
+            # reference group 分組呈現：直接用指定欄位
+            hue_col = hue_col_override
+            hue_order = sorted(dfp[hue_col].astype(str).unique().tolist())
+            dfp = dfp[dfp[hue_col].isin(hue_order)].copy()
+        else:
+            dfp, hue_col, hue_order = self._apply_radius_grouping(
+                dfp,
+                base_hue_col="GroupName"
+            )
 
-        dfp = dfp[dfp[hue_col].isin(hue_order)].copy()
+            dfp = dfp[dfp[hue_col].isin(hue_order)].copy()
 
         # palette
         num_items = len(hue_order)

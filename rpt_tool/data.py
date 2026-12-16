@@ -318,6 +318,10 @@ class DataMixin:
         self._box_cache.clear()
         self._well_iso_index = None
 
+        # 資料重載後，清除已不存在的 reference group 成員
+        if hasattr(self, "_ref_prune_after_reload"):
+            self._ref_prune_after_reload()
+
         exclude = {
             "Lot", "Wafer", "Site",
             "GroupName", "corr_lot", "lot_wafer",
