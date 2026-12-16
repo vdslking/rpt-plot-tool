@@ -2,7 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
+using Parquet;
+using Parquet.Data;
+using Parquet.Schema;
 using RptPlotterCs.Core;
 
 namespace RptPlotterCs.Parsers
@@ -14,6 +19,14 @@ namespace RptPlotterCs.Parsers
             "GroupName", "Lot", "corr_lot", "lot_wafer", "Wafer", "Site", "SITE_NAME", "Product", "Filename", "Date", "Category"
         };
 
+        private static readonly Regex MachineAxisRegex = new Regex(
+            @"(?:^|_)([A-Z]{3}\d)([XY])(?:_|$)",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex LongSiteHeaderRegex = new Regex(
+            @"<([^->]+)-\d+>\(([-]?\d+),([-]?\d+)\)",
+            RegexOptions.Compiled);
+
         public static ColumnarDataFrame LoadDataFile(string filePath)
         {
             string ext = Path.GetExtension(filePath).ToLowerInvariant();
@@ -24,7 +37,7 @@ namespace RptPlotterCs.Parsers
             if (ext == ".ad5")
                 return LoadAd5File(filePath);
             if (ext == ".parquet")
-                return LoadBinaryColumnarOrCsv(filePath);
+                return LoadParquetOrBinary(filePath);
             return LoadCsvFile(filePath);
         }
 
@@ -130,11 +143,107 @@ namespace RptPlotterCs.Parsers
             return df;
         }
 
+        /// <summary>
+        /// Parses company RPT format (LOT= ..., *** WAFER &lt;num&gt;\t&lt;site1&gt;...) matching Python parsers.parse_rpt_files(),
+        /// with graceful fallback to generic tab/space/CSV tables.
+        /// </summary>
         public static ColumnarDataFrame LoadRptFile(string filePath)
         {
             using StreamReader sr = OpenReaderWithFallbackEncoding(filePath);
             string[] allLines = sr.ReadToEnd().Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
 
+            // 1. Check for standard company RPT format: lines containing "*** WAFER"
+            bool hasStarWafer = false;
+            for (int i = 0; i < allLines.Length; i++)
+            {
+                if (allLines[i].TrimStart().StartsWith("*** WAFER", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasStarWafer = true;
+                    break;
+                }
+            }
+
+            if (hasStarWafer)
+            {
+                List<string> paramNames = new List<string>();
+                HashSet<string> paramSet = new HashSet<string>(StringComparer.Ordinal);
+                List<(string lot, string wafer, string site)> rowMeta = new List<(string, string, string)>();
+                List<Dictionary<string, double>> rowValues = new List<Dictionary<string, double>>();
+
+                string lot = Path.GetFileNameWithoutExtension(filePath);
+                int i = 0;
+                while (i < allLines.Length)
+                {
+                    string line = allLines[i];
+                    if (line.Contains("LOT=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Match lm = Regex.Match(line, @"LOT=\s*(\S+)", RegexOptions.IgnoreCase);
+                        if (lm.Success) lot = lm.Groups[1].Value.Trim();
+                    }
+
+                    string trimmed = line.Trim();
+                    if (trimmed.StartsWith("*** WAFER", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Match wm = Regex.Match(trimmed, @"WAFER\s+(\d+)", RegexOptions.IgnoreCase);
+                        string wafer = wm.Success ? wm.Groups[1].Value.Trim() : "1";
+
+                        string[] parts = trimmed.Split('\t', StringSplitOptions.RemoveEmptyEntries);
+                        List<string> siteNames = new List<string>();
+                        for (int p = 1; p < parts.Length; p++)
+                        {
+                            string s = parts[p].Trim();
+                            if (!string.IsNullOrEmpty(s)) siteNames.Add(s);
+                        }
+
+                        var paramDict = new Dictionary<string, string[]>(StringComparer.Ordinal);
+                        int j = i + 1;
+                        while (j < allLines.Length)
+                        {
+                            string pl = allLines[j].Trim();
+                            if (string.IsNullOrEmpty(pl) || pl.StartsWith("*** WAFER", StringComparison.OrdinalIgnoreCase))
+                                break;
+                            string cleaned = Regex.Replace(pl, @"\t\s\t", "\t\t");
+                            string[] p2 = Regex.Split(cleaned, @"\t+").Where(x => !string.IsNullOrEmpty(x)).ToArray();
+                            if (p2.Length >= 3)
+                            {
+                                string pName = p2[1].Trim();
+                                string[] vals = new string[p2.Length - 2];
+                                Array.Copy(p2, 2, vals, 0, vals.Length);
+                                paramDict[pName] = vals;
+                                if (paramSet.Add(pName)) paramNames.Add(pName);
+                            }
+                            j++;
+                        }
+
+                        for (int sIdx = 0; sIdx < siteNames.Count; sIdx++)
+                        {
+                            string site = siteNames[sIdx];
+                            if (string.IsNullOrWhiteSpace(site)) continue;
+                            var dict = new Dictionary<string, double>(StringComparer.Ordinal);
+                            foreach (var kv in paramDict)
+                            {
+                                if (sIdx < kv.Value.Length &&
+                                    double.TryParse(kv.Value[sIdx].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double dv))
+                                {
+                                    dict[kv.Key] = dv;
+                                }
+                            }
+                            rowMeta.Add((lot, wafer, site));
+                            rowValues.Add(dict);
+                        }
+
+                        i = j;
+                    }
+                    else
+                    {
+                        i++;
+                    }
+                }
+
+                return BuildDataFrameFromParsedRecords(filePath, paramNames, rowMeta, rowValues);
+            }
+
+            // 2. Fallback: CSV or generic whitespace-delimited RPT table
             int tableStartIdx = -1;
             for (int i = 0; i < Math.Min(allLines.Length, 100); i++)
             {
@@ -153,9 +262,9 @@ namespace RptPlotterCs.Parsers
                 return LoadCsvFile(filePath);
             }
 
-            List<string> paramNames = new List<string>();
-            List<Dictionary<string, double>> rowValues = new List<Dictionary<string, double>>();
-            List<(string lot, string wafer, string site)> rowMeta = new List<(string, string, string)>();
+            List<string> fbParams = new List<string>();
+            List<Dictionary<string, double>> fbValues = new List<Dictionary<string, double>>();
+            List<(string lot, string wafer, string site)> fbMeta = new List<(string, string, string)>();
 
             string currentLot = Path.GetFileNameWithoutExtension(filePath);
             string currentWafer = "1";
@@ -191,8 +300,8 @@ namespace RptPlotterCs.Parsers
                     for (int p = 1; p < parts.Length; p++)
                     {
                         string h = parts[p];
-                        if (!KnownStringMetaColumns.Contains(h) && !paramNames.Contains(h))
-                            paramNames.Add(h);
+                        if (!KnownStringMetaColumns.Contains(h) && !fbParams.Contains(h))
+                            fbParams.Add(h);
                     }
                     continue;
                 }
@@ -220,29 +329,149 @@ namespace RptPlotterCs.Parsers
 
                     if (dict.Count > 0)
                     {
-                        rowMeta.Add((lot, wafer, site));
-                        rowValues.Add(dict);
+                        fbMeta.Add((lot, wafer, site));
+                        fbValues.Add(dict);
                     }
                 }
             }
 
-            return BuildDataFrameFromParsedRecords(filePath, paramNames, rowMeta, rowValues);
+            return BuildDataFrameFromParsedRecords(filePath, fbParams, fbMeta, fbValues);
         }
 
+        private static string ConvertAd5ToSite(int ad5X, int ad5Y, string measureAxis)
+        {
+            int shotX, shotY;
+            if (string.Equals(measureAxis, "X", StringComparison.OrdinalIgnoreCase))
+            {
+                shotX = ad5X - 6;
+                shotY = ad5Y - 5;
+            }
+            else
+            {
+                shotX = 6 - ad5Y;
+                shotY = ad5X - 5;
+            }
+            return RptConstants.ShotToSite.TryGetValue((shotX, shotY), out string? realSite)
+                ? realSite
+                : $"Unknown({ad5X},{ad5Y})";
+        }
+
+        /// <summary>
+        /// Parses company .long files (&lt;Lot_ID&gt;, No./DataType header with &lt;wafer-idx&gt;(ad5_x,ad5_y),
+        /// machine X/Y axis coordinate conversion) matching Python parsers.parse_long_files(),
+        /// with fallback to generic 3-5 column long tables.
+        /// </summary>
         public static ColumnarDataFrame LoadLongFile(string filePath)
         {
             using StreamReader sr = OpenReaderWithFallbackEncoding(filePath);
-            List<string> paramNames = new List<string>();
-            HashSet<string> paramSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string[] allLines = sr.ReadToEnd().Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
+
+            // 1. Check for company .long format ("No./DataType" or "<Lot_ID>")
+            bool isCompanyLong = false;
+            for (int i = 0; i < Math.Min(allLines.Length, 200); i++)
+            {
+                if (allLines[i].Contains("No./DataType", StringComparison.Ordinal) ||
+                    allLines[i].Contains("<Lot_ID>", StringComparison.Ordinal))
+                {
+                    isCompanyLong = true;
+                    break;
+                }
+            }
+
+            if (isCompanyLong)
+            {
+                string filename = Path.GetFileName(filePath);
+                Match axisMatch = MachineAxisRegex.Match(filename);
+                string measureAxis = axisMatch.Success ? axisMatch.Groups[2].Value.ToUpperInvariant() : "Y";
+
+                string lot = Path.GetFileNameWithoutExtension(filePath);
+                var paramNames = new List<string>();
+                var paramSet = new HashSet<string>(StringComparer.Ordinal);
+                var fileData = new Dictionary<(string wafer, string site), Dictionary<string, double>>();
+                var currentSiteInfo = new List<(int colIdx, string wafer, string site)>();
+
+                foreach (string rawLine in allLines)
+                {
+                    string lineStrip = rawLine.Trim();
+                    if (string.IsNullOrEmpty(lineStrip)) continue;
+
+                    if (rawLine.Contains("<Lot_ID>", StringComparison.Ordinal))
+                    {
+                        Match lm = Regex.Match(rawLine, @"<Lot_ID>\s*:\s*(\S+)");
+                        if (lm.Success) lot = lm.Groups[1].Value.Trim();
+                        continue;
+                    }
+
+                    if (lineStrip.Contains("No./DataType", StringComparison.Ordinal))
+                    {
+                        string[] headers = Regex.Split(lineStrip, @"\s+");
+                        currentSiteInfo.Clear();
+                        for (int idx = 0; idx < headers.Length; idx++)
+                        {
+                            Match m = LongSiteHeaderRegex.Match(headers[idx]);
+                            if (!m.Success) continue;
+                            string wafer = m.Groups[1].Value.Trim();
+                            int ad5X = int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
+                            int ad5Y = int.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture);
+                            string realSite = ConvertAd5ToSite(ad5X, ad5Y, measureAxis);
+                            currentSiteInfo.Add((idx, wafer, realSite));
+                        }
+                        continue;
+                    }
+
+                    if (currentSiteInfo.Count > 0 && char.IsDigit(lineStrip[0]))
+                    {
+                        string[] parts = Regex.Split(lineStrip, @"\s+");
+                        if (parts.Length >= 3)
+                        {
+                            string paramName = parts[1];
+                            if (paramSet.Add(paramName)) paramNames.Add(paramName);
+                            foreach (var (colIdx, wafer, site) in currentSiteInfo)
+                            {
+                                if (colIdx >= parts.Length) continue;
+                                if (double.TryParse(parts[colIdx], NumberStyles.Float, CultureInfo.InvariantCulture, out double dv))
+                                {
+                                    var key = (wafer, site);
+                                    if (!fileData.TryGetValue(key, out var pDict))
+                                    {
+                                        pDict = new Dictionary<string, double>(StringComparer.Ordinal);
+                                        fileData[key] = pDict;
+                                    }
+                                    pDict[paramName] = dv;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                var sortedKeys = fileData.Keys
+                    .Where(k => !string.IsNullOrWhiteSpace(k.site))
+                    .OrderBy(k => k.wafer, StringComparer.Ordinal)
+                    .ThenBy(k => int.TryParse(k.site, out int sn) ? sn : int.MaxValue)
+                    .ThenBy(k => k.site, StringComparer.Ordinal)
+                    .ToList();
+
+                var rowMeta = new List<(string lot, string wafer, string site)>(sortedKeys.Count);
+                var rowValues = new List<Dictionary<string, double>>(sortedKeys.Count);
+                foreach (var k in sortedKeys)
+                {
+                    rowMeta.Add((lot, k.wafer, k.site));
+                    rowValues.Add(fileData[k]);
+                }
+                return BuildDataFrameFromParsedRecords(filePath, paramNames, rowMeta, rowValues);
+            }
+
+            // 2. Fallback: generic 3-5 column long CSV/TSV
+            List<string> fbParams = new List<string>();
+            HashSet<string> fbParamSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var keyToIndex = new Dictionary<(string lot, string wafer, string site), int>();
-            List<(string lot, string wafer, string site)> rowMeta = new List<(string, string, string)>();
-            List<Dictionary<string, double>> rowValues = new List<Dictionary<string, double>>();
+            List<(string lot, string wafer, string site)> fbMeta = new List<(string, string, string)>();
+            List<Dictionary<string, double>> fbValues = new List<Dictionary<string, double>>();
 
             string defaultLot = Path.GetFileNameWithoutExtension(filePath);
-            string? line;
-            while ((line = sr.ReadLine()) != null)
+            foreach (string rawLine in allLines)
             {
-                line = line.Trim();
+                string line = rawLine.Trim();
                 if (string.IsNullOrEmpty(line) || line.StartsWith("#")) continue;
                 string[] parts = line.Contains(",")
                     ? line.Split(',')
@@ -284,24 +513,137 @@ namespace RptPlotterCs.Parsers
                 if (!double.TryParse(valStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double dv))
                     continue;
 
-                if (paramSet.Add(param)) paramNames.Add(param);
+                if (fbParamSet.Add(param)) fbParams.Add(param);
 
                 var key = (lot, wafer, site);
                 if (!keyToIndex.TryGetValue(key, out int rIdx))
                 {
-                    rIdx = rowMeta.Count;
+                    rIdx = fbMeta.Count;
                     keyToIndex[key] = rIdx;
-                    rowMeta.Add(key);
-                    rowValues.Add(new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase));
+                    fbMeta.Add(key);
+                    fbValues.Add(new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase));
                 }
-                rowValues[rIdx][param] = dv;
+                fbValues[rIdx][param] = dv;
             }
 
-            return BuildDataFrameFromParsedRecords(filePath, paramNames, rowMeta, rowValues);
+            return BuildDataFrameFromParsedRecords(filePath, fbParams, fbMeta, fbValues);
         }
 
+        /// <summary>
+        /// Parses company .ad5 files (#HS / #SN / #SV blocks with machine X/Y axis coordinate conversion)
+        /// matching Python parsers.parse_ad5_files(), with fallback to RPT/LONG/CSV.
+        /// </summary>
         public static ColumnarDataFrame LoadAd5File(string filePath)
         {
+            using StreamReader sr = OpenReaderWithFallbackEncoding(filePath);
+            string[] lines = sr.ReadToEnd().Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
+
+            bool hasAd5Markers = false;
+            for (int i = 0; i < Math.Min(lines.Length, 200); i++)
+            {
+                string t = lines[i].Trim();
+                if (t.StartsWith("#HS", StringComparison.Ordinal) ||
+                    t.StartsWith("#SN", StringComparison.Ordinal) ||
+                    t.StartsWith("#SV", StringComparison.Ordinal))
+                {
+                    hasAd5Markers = true;
+                    break;
+                }
+            }
+
+            if (hasAd5Markers)
+            {
+                string filename = Path.GetFileName(filePath);
+                Match axisMatch = MachineAxisRegex.Match(filename);
+                string measureAxis = axisMatch.Success ? axisMatch.Groups[2].Value.ToUpperInvariant() : "Y";
+
+                string lotId = "UNKNOWN";
+                string currentWafer = "";
+                string currentParam = "";
+
+                var paramNames = new List<string>();
+                var paramSet = new HashSet<string>(StringComparer.Ordinal);
+                var siteData = new Dictionary<(string lot, string wafer, string site), Dictionary<string, double>>();
+
+                int idx = 0;
+                while (idx < lines.Length)
+                {
+                    string line = lines[idx].Trim();
+                    if (line.StartsWith("#HS", StringComparison.Ordinal))
+                    {
+                        if (idx + 4 < lines.Length) lotId = lines[idx + 4].Trim();
+                        idx++;
+                        continue;
+                    }
+                    if (line.StartsWith("#SN", StringComparison.Ordinal))
+                    {
+                        if (idx + 2 < lines.Length)
+                        {
+                            currentWafer = lines[idx + 1].Trim();
+                            currentParam = lines[idx + 2].Trim();
+                            if (!string.IsNullOrEmpty(currentParam) && paramSet.Add(currentParam))
+                                paramNames.Add(currentParam);
+                            idx += 3;
+                        }
+                        else
+                        {
+                            idx++;
+                        }
+                        continue;
+                    }
+                    if (line.StartsWith("#SV", StringComparison.Ordinal))
+                    {
+                        string[] parts = line.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                        if (parts.Length < 2 || !int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int count))
+                        {
+                            idx++;
+                            continue;
+                        }
+
+                        int svStart = idx + 1;
+                        int svEnd = Math.Min(lines.Length, svStart + count);
+                        for (int j = svStart; j + 2 < svEnd; j += 3)
+                        {
+                            if (!int.TryParse(lines[j].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int ad5X) ||
+                                !int.TryParse(lines[j + 1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int ad5Y))
+                                continue;
+
+                            string realSite = ConvertAd5ToSite(ad5X, ad5Y, measureAxis);
+                            if (double.TryParse(lines[j + 2].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double dv))
+                            {
+                                var key = (lotId, currentWafer, realSite);
+                                if (!siteData.TryGetValue(key, out var pDict))
+                                {
+                                    pDict = new Dictionary<string, double>(StringComparer.Ordinal);
+                                    siteData[key] = pDict;
+                                }
+                                pDict[currentParam] = dv;
+                            }
+                        }
+
+                        idx += count + 1;
+                        continue;
+                    }
+                    idx++;
+                }
+
+                var sortedKeys = siteData.Keys
+                    .OrderBy(k => k.lot, StringComparer.Ordinal)
+                    .ThenBy(k => k.wafer, StringComparer.Ordinal)
+                    .ThenBy(k => int.TryParse(k.site, out int sn) ? sn : int.MaxValue)
+                    .ThenBy(k => k.site, StringComparer.Ordinal)
+                    .ToList();
+
+                var rowMeta = new List<(string lot, string wafer, string site)>(sortedKeys.Count);
+                var rowValues = new List<Dictionary<string, double>>(sortedKeys.Count);
+                foreach (var k in sortedKeys)
+                {
+                    rowMeta.Add(k);
+                    rowValues.Add(siteData[k]);
+                }
+                return BuildDataFrameFromParsedRecords(filePath, paramNames, rowMeta, rowValues);
+            }
+
             ColumnarDataFrame df = LoadRptFile(filePath);
             if (df.RowCount == 0)
                 df = LoadLongFile(filePath);
@@ -310,37 +652,314 @@ namespace RptPlotterCs.Parsers
             return df;
         }
 
-        public static ColumnarDataFrame LoadBinaryColumnarOrCsv(string filePath)
+        /// <summary>
+        /// Reads standard Apache Parquet files (PAR1 magic via Parquet.Net),
+        /// with backwards compatibility for legacy RPTB binary files and CSV fallback.
+        /// </summary>
+        public static ColumnarDataFrame LoadParquetOrBinary(string filePath)
         {
-            using FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             byte[] magic = new byte[4];
-            if (fs.Read(magic, 0, 4) == 4 && magic[0] == (byte)'R' && magic[1] == (byte)'P' && magic[2] == (byte)'T' && magic[3] == (byte)'B')
+            using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             {
-                using BinaryReader br = new BinaryReader(fs, Encoding.UTF8, leaveOpen: true);
-                int rowCount = br.ReadInt32();
-                int sColCount = br.ReadInt32();
-                int dColCount = br.ReadInt32();
-                ColumnarDataFrame df = new ColumnarDataFrame(rowCount);
-                for (int sc = 0; sc < sColCount; sc++)
+                if (fs.Read(magic, 0, 4) < 4)
+                    return LoadCsvFile(filePath);
+
+                // 1. Standard Apache Parquet ("PAR1")
+                if (magic[0] == (byte)'P' && magic[1] == (byte)'A' && magic[2] == (byte)'R' && magic[3] == (byte)'1')
                 {
-                    string name = br.ReadString();
-                    string[] arr = new string[rowCount];
-                    for (int r = 0; r < rowCount; r++) arr[r] = br.ReadString();
-                    df.SetStringColumn(name, arr);
+                    fs.Position = 0;
+                    return ReadApacheParquet(fs, filePath);
                 }
-                for (int dc = 0; dc < dColCount; dc++)
+
+                // 2. Legacy custom RPTB binary format
+                if (magic[0] == (byte)'R' && magic[1] == (byte)'P' && magic[2] == (byte)'T' && magic[3] == (byte)'B')
                 {
-                    string name = br.ReadString();
-                    double[] arr = new double[rowCount];
-                    for (int r = 0; r < rowCount; r++) arr[r] = br.ReadDouble();
-                    df.SetDoubleColumn(name, arr);
+                    using BinaryReader br = new BinaryReader(fs, Encoding.UTF8, leaveOpen: true);
+                    int rowCount = br.ReadInt32();
+                    int sColCount = br.ReadInt32();
+                    int dColCount = br.ReadInt32();
+                    ColumnarDataFrame df = new ColumnarDataFrame(rowCount);
+                    for (int sc = 0; sc < sColCount; sc++)
+                    {
+                        string name = br.ReadString();
+                        string[] arr = new string[rowCount];
+                        for (int r = 0; r < rowCount; r++) arr[r] = br.ReadString();
+                        df.SetStringColumn(name, arr);
+                    }
+                    for (int dc = 0; dc < dColCount; dc++)
+                    {
+                        string name = br.ReadString();
+                        double[] arr = new double[rowCount];
+                        for (int r = 0; r < rowCount; r++) arr[r] = br.ReadDouble();
+                        df.SetDoubleColumn(name, arr);
+                    }
+                    df.EnsureMetadataColumns(Path.GetFileNameWithoutExtension(filePath), Path.GetFileName(filePath));
+                    df.EnsureDefaultMapCoordinates();
+                    return df;
                 }
-                df.EnsureMetadataColumns(Path.GetFileNameWithoutExtension(filePath), Path.GetFileName(filePath));
-                df.EnsureDefaultMapCoordinates();
-                return df;
             }
-            fs.Close();
             return LoadCsvFile(filePath);
+        }
+
+        private static ColumnarDataFrame ReadApacheParquet(Stream stream, string filePath)
+        {
+            return ReadApacheParquetAsync(stream, filePath).GetAwaiter().GetResult();
+        }
+
+        private static async System.Threading.Tasks.Task<ColumnarDataFrame> ReadApacheParquetAsync(Stream stream, string filePath)
+        {
+            await using ParquetReader reader = await ParquetReader.CreateAsync(stream);
+            DataField[] fields = reader.Schema.GetDataFields();
+            int totalRows = 0;
+            int[] rgRowCounts = new int[reader.RowGroupCount];
+            for (int rg = 0; rg < reader.RowGroupCount; rg++)
+            {
+                using ParquetRowGroupReader rgr = reader.OpenRowGroupReader(rg);
+                rgRowCounts[rg] = (int)rgr.RowCount;
+                totalRows += rgRowCounts[rg];
+            }
+
+            ColumnarDataFrame df = new ColumnarDataFrame(totalRows);
+            foreach (DataField field in fields)
+            {
+                string colName = field.Name.Trim();
+                bool isStringOrBytes = field.ClrType == typeof(string)
+                    || field.ClrType == typeof(ReadOnlyMemory<char>)
+                    || field.ClrType == typeof(ReadOnlyMemory<byte>)
+                    || field.ClrType == typeof(byte[]);
+                bool forceString = KnownStringMetaColumns.Contains(colName) || isStringOrBytes;
+                if (forceString)
+                {
+                    string[] sCol = new string[totalRows];
+                    int offset = 0;
+                    for (int rg = 0; rg < reader.RowGroupCount; rg++)
+                    {
+                        int rgRows = rgRowCounts[rg];
+                        if (rgRows <= 0) continue;
+                        using ParquetRowGroupReader rgr = reader.OpenRowGroupReader(rg);
+                        await ReadParquetColumnToStringAsync(rgr, field, rgRows, sCol, offset);
+                        offset += rgRows;
+                    }
+                    df.SetStringColumn(CanonicalMetaName(colName), sCol);
+                }
+                else
+                {
+                    double[] dCol = new double[totalRows];
+                    Array.Fill(dCol, double.NaN);
+                    int offset = 0;
+                    for (int rg = 0; rg < reader.RowGroupCount; rg++)
+                    {
+                        int rgRows = rgRowCounts[rg];
+                        if (rgRows <= 0) continue;
+                        using ParquetRowGroupReader rgr = reader.OpenRowGroupReader(rg);
+                        await ReadParquetColumnToDoubleAsync(rgr, field, rgRows, dCol, offset);
+                        offset += rgRows;
+                    }
+                    df.SetDoubleColumn(colName, dCol);
+                }
+            }
+
+            df.EnsureMetadataColumns(Path.GetFileNameWithoutExtension(filePath), Path.GetFileName(filePath));
+            df.EnsureDefaultMapCoordinates();
+            return df;
+        }
+
+        private static async System.Threading.Tasks.Task ReadParquetColumnToStringAsync(
+            ParquetRowGroupReader rgr, DataField field, int rgRows, string[] dest, int offset)
+        {
+            Type clr = field.ClrType;
+            if (clr == typeof(string)
+                || clr == typeof(ReadOnlyMemory<char>)
+                || clr == typeof(ReadOnlyMemory<byte>)
+                || clr == typeof(byte[]))
+            {
+                try
+                {
+                    string?[] buf = new string?[rgRows];
+                    await rgr.ReadAsync(field, buf.AsMemory());
+                    for (int i = 0; i < rgRows; i++) dest[offset + i] = buf[i] ?? "";
+                    return;
+                }
+                catch
+                {
+                    byte[]?[] buf = new byte[]?[rgRows];
+                    await rgr.ReadAsync(field, buf.AsMemory());
+                    for (int i = 0; i < rgRows; i++)
+                        dest[offset + i] = buf[i] != null ? Encoding.UTF8.GetString(buf[i]!) : "";
+                    return;
+                }
+            }
+            // Numeric metadata column (e.g. pandas stored Wafer/Site as int64/double)
+            double[] tmp = new double[rgRows];
+            Array.Fill(tmp, double.NaN);
+            await ReadParquetColumnToDoubleAsync(rgr, field, rgRows, tmp, 0);
+            for (int i = 0; i < rgRows; i++)
+            {
+                double v = tmp[i];
+                if (double.IsNaN(v) || double.IsInfinity(v)) dest[offset + i] = "";
+                else if (Math.Abs(v - Math.Round(v)) < 1e-9) dest[offset + i] = ((long)Math.Round(v)).ToString(CultureInfo.InvariantCulture);
+                else dest[offset + i] = v.ToString(CultureInfo.InvariantCulture);
+            }
+        }
+
+        private static async System.Threading.Tasks.Task ReadParquetColumnToDoubleAsync(
+            ParquetRowGroupReader rgr, DataField field, int rgRows, double[] dest, int offset)
+        {
+            Type clr = field.ClrType;
+            bool nullable = field.IsNullable;
+
+            if (clr == typeof(double))
+            {
+                if (nullable)
+                {
+                    double?[] buf = new double?[rgRows];
+                    await rgr.ReadAsync<double>(field, buf.AsMemory());
+                    for (int i = 0; i < rgRows; i++) dest[offset + i] = buf[i] ?? double.NaN;
+                }
+                else
+                {
+                    await rgr.ReadAsync<double>(field, dest.AsMemory(offset, rgRows));
+                }
+                return;
+            }
+            if (clr == typeof(float))
+            {
+                if (nullable)
+                {
+                    float?[] buf = new float?[rgRows];
+                    await rgr.ReadAsync<float>(field, buf.AsMemory());
+                    for (int i = 0; i < rgRows; i++) dest[offset + i] = buf[i] is float v ? v : double.NaN;
+                }
+                else
+                {
+                    float[] buf = new float[rgRows];
+                    await rgr.ReadAsync<float>(field, buf.AsMemory());
+                    for (int i = 0; i < rgRows; i++) dest[offset + i] = buf[i];
+                }
+                return;
+            }
+            if (clr == typeof(long))
+            {
+                if (nullable)
+                {
+                    long?[] buf = new long?[rgRows];
+                    await rgr.ReadAsync<long>(field, buf.AsMemory());
+                    for (int i = 0; i < rgRows; i++) dest[offset + i] = buf[i] is long v ? v : double.NaN;
+                }
+                else
+                {
+                    long[] buf = new long[rgRows];
+                    await rgr.ReadAsync<long>(field, buf.AsMemory());
+                    for (int i = 0; i < rgRows; i++) dest[offset + i] = buf[i];
+                }
+                return;
+            }
+            if (clr == typeof(int))
+            {
+                if (nullable)
+                {
+                    int?[] buf = new int?[rgRows];
+                    await rgr.ReadAsync<int>(field, buf.AsMemory());
+                    for (int i = 0; i < rgRows; i++) dest[offset + i] = buf[i] is int v ? v : double.NaN;
+                }
+                else
+                {
+                    int[] buf = new int[rgRows];
+                    await rgr.ReadAsync<int>(field, buf.AsMemory());
+                    for (int i = 0; i < rgRows; i++) dest[offset + i] = buf[i];
+                }
+                return;
+            }
+            if (clr == typeof(short))
+            {
+                if (nullable)
+                {
+                    short?[] buf = new short?[rgRows];
+                    await rgr.ReadAsync<short>(field, buf.AsMemory());
+                    for (int i = 0; i < rgRows; i++) dest[offset + i] = buf[i] is short v ? v : double.NaN;
+                }
+                else
+                {
+                    short[] buf = new short[rgRows];
+                    await rgr.ReadAsync<short>(field, buf.AsMemory());
+                    for (int i = 0; i < rgRows; i++) dest[offset + i] = buf[i];
+                }
+                return;
+            }
+            if (clr == typeof(decimal))
+            {
+                if (nullable)
+                {
+                    decimal?[] buf = new decimal?[rgRows];
+                    await rgr.ReadAsync<decimal>(field, buf.AsMemory());
+                    for (int i = 0; i < rgRows; i++) dest[offset + i] = buf[i] is decimal v ? (double)v : double.NaN;
+                }
+                else
+                {
+                    decimal[] buf = new decimal[rgRows];
+                    await rgr.ReadAsync<decimal>(field, buf.AsMemory());
+                    for (int i = 0; i < rgRows; i++) dest[offset + i] = (double)buf[i];
+                }
+                return;
+            }
+            if (clr == typeof(bool))
+            {
+                if (nullable)
+                {
+                    bool?[] buf = new bool?[rgRows];
+                    await rgr.ReadAsync<bool>(field, buf.AsMemory());
+                    for (int i = 0; i < rgRows; i++) dest[offset + i] = buf[i] is bool v ? (v ? 1.0 : 0.0) : double.NaN;
+                }
+                else
+                {
+                    bool[] buf = new bool[rgRows];
+                    await rgr.ReadAsync<bool>(field, buf.AsMemory());
+                    for (int i = 0; i < rgRows; i++) dest[offset + i] = buf[i] ? 1.0 : 0.0;
+                }
+                return;
+            }
+            if (clr == typeof(string) || clr == typeof(ReadOnlyMemory<char>))
+            {
+                string?[] buf = new string?[rgRows];
+                await rgr.ReadAsync(field, buf.AsMemory());
+                for (int i = 0; i < rgRows; i++)
+                {
+                    dest[offset + i] = double.TryParse(buf[i], NumberStyles.Float, CultureInfo.InvariantCulture, out double v) ? v : double.NaN;
+                }
+            }
+        }
+
+        private static void WriteApacheParquet(ColumnarDataFrame df, string filePath)
+        {
+            WriteApacheParquetAsync(df, filePath).GetAwaiter().GetResult();
+        }
+
+        private static async System.Threading.Tasks.Task WriteApacheParquetAsync(ColumnarDataFrame df, string filePath)
+        {
+            var sNames = new List<string>(df.StringColumnNames);
+            var dNames = new List<string>(df.DoubleColumnNames);
+            var fields = new List<Field>(sNames.Count + dNames.Count);
+            foreach (string s in sNames) fields.Add(new DataField<string>(s));
+            foreach (string d in dNames) fields.Add(new DataField<double>(d));
+
+            ParquetSchema schema = new ParquetSchema(fields);
+            await using FileStream fs = new FileStream(filePath, FileMode.Create, FileAccess.Write);
+            await using ParquetWriter writer = await ParquetWriter.CreateAsync(schema, fs);
+            using ParquetRowGroupWriter rgw = writer.CreateRowGroup();
+
+            int fIdx = 0;
+            foreach (string s in sNames)
+            {
+                string[] src = df.GetStringColumn(s);
+                string[] clean = new string[df.RowCount];
+                for (int r = 0; r < df.RowCount; r++) clean[r] = src[r] ?? "";
+                await rgw.WriteAsync((DataField)fields[fIdx++], clean);
+            }
+            foreach (string d in dNames)
+            {
+                double[] src = df.GetDoubleColumn(d);
+                await rgw.WriteAsync<double>((DataField)fields[fIdx++], src.AsMemory());
+            }
         }
 
         public static void ExportDataFrame(ColumnarDataFrame df, string filePath)
@@ -348,26 +967,7 @@ namespace RptPlotterCs.Parsers
             string ext = Path.GetExtension(filePath).ToLowerInvariant();
             if (ext == ".parquet")
             {
-                using FileStream fs = new FileStream(filePath, FileMode.Create, FileAccess.Write);
-                using BinaryWriter bw = new BinaryWriter(fs, Encoding.UTF8);
-                bw.Write(new byte[] { (byte)'R', (byte)'P', (byte)'T', (byte)'B' });
-                bw.Write(df.RowCount);
-                var sNames = new List<string>(df.StringColumnNames);
-                var dNames = new List<string>(df.DoubleColumnNames);
-                bw.Write(sNames.Count);
-                bw.Write(dNames.Count);
-                foreach (string sName in sNames)
-                {
-                    bw.Write(sName);
-                    string[] col = df.GetStringColumn(sName);
-                    for (int r = 0; r < df.RowCount; r++) bw.Write(col[r] ?? "");
-                }
-                foreach (string dName in dNames)
-                {
-                    bw.Write(dName);
-                    double[] col = df.GetDoubleColumn(dName);
-                    for (int r = 0; r < df.RowCount; r++) bw.Write(col[r]);
-                }
+                WriteApacheParquet(df, filePath);
                 return;
             }
 
@@ -476,7 +1076,12 @@ namespace RptPlotterCs.Parsers
             string? line;
             while ((line = sr.ReadLine()) != null)
             {
-                if (string.IsNullOrWhiteSpace(line)) continue;
+                // FIX-19: Preserve blank / empty-title rows in order so batch PPT export stops at first blank row
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    result.Add(new PlotSettingRow { Title = "", IsBlankRow = true });
+                    continue;
+                }
                 List<string> row = ParseCsvRow(line);
 
                 string GetVal(params string[] names)
@@ -492,8 +1097,18 @@ namespace RptPlotterCs.Parsers
                 string title = GetVal("title", "Title", "PlotTitle", "Item");
                 string xExpr = GetVal("x_col", "x_plot", "X", "x_expr", "X_Plot");
                 string yExpr = GetVal("y_col", "y_plot", "Y", "y_expr", "Y_Plot");
-                if (string.IsNullOrEmpty(title) && string.IsNullOrEmpty(xExpr) && string.IsNullOrEmpty(yExpr))
+                if (string.IsNullOrEmpty(title) || string.Equals(title, "nan", StringComparison.OrdinalIgnoreCase) ||
+                    string.IsNullOrEmpty(xExpr) || string.IsNullOrEmpty(yExpr))
+                {
+                    result.Add(new PlotSettingRow
+                    {
+                        Title = string.Equals(title, "nan", StringComparison.OrdinalIgnoreCase) ? "" : title,
+                        XPlot = xExpr,
+                        YPlot = yExpr,
+                        IsBlankRow = true
+                    });
                     continue;
+                }
 
                 string targetXRaw = GetVal("Target_X", "target_x");
                 string targetYRaw = GetVal("Target_Y", "target_y");
@@ -501,7 +1116,6 @@ namespace RptPlotterCs.Parsers
                 double target = ParseDoubleOrDefault(GetVal("Target", "target"), double.NaN);
                 double usl = ParseDoubleOrDefault(GetVal("USL", "usl", "SpecHigh"), double.NaN);
 
-                // If Target_X or Target_Y has LSL,Target,USL (like Python plot_settings.csv)
                 if (double.IsNaN(target) && !string.IsNullOrEmpty(targetXRaw))
                 {
                     var txList = RptConstants.ParseCommaFloatsKeepNaN(targetXRaw);
@@ -520,7 +1134,7 @@ namespace RptPlotterCs.Parsers
                 var item = new PlotSettingRow
                 {
                     Category = GetVal("Category", "category", "Group", "Type"),
-                    Title = string.IsNullOrEmpty(title) ? $"{yExpr} vs {xExpr}" : title,
+                    Title = title,
                     XPlot = xExpr,
                     YPlot = yExpr,
                     XTitle = GetVal("xlabel", "x_title", "XTitle", "x_label"),
@@ -541,7 +1155,8 @@ namespace RptPlotterCs.Parsers
                     DoCorner = ParseBool(GetVal("Corner", "corner", "do_corner")),
                     CornerXRaw = GetVal("Corner_X", "corner_x"),
                     CornerYRaw = GetVal("Corner_Y", "corner_y"),
-                    LayoutType = (int)ParseDoubleOrDefault(GetVal("layout_type", "LayoutType"), 3.0)
+                    LayoutType = (int)ParseDoubleOrDefault(GetVal("layout_type", "LayoutType"), 3.0),
+                    IsBlankRow = false
                 };
 
                 if (string.IsNullOrEmpty(item.Category))

@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Text;
 using RptPlotterCs.Analysis;
 using RptPlotterCs.Core;
 using RptPlotterCs.Exporters;
@@ -373,28 +376,69 @@ namespace RptPlotterCs
         private static int RunComprehensiveSelfTest()
         {
             Console.WriteLine("=================================================================");
-            Console.WriteLine(" RPT Plotter C# (.NET 8) - Full 24-Feature Self-Test Suite");
+            Console.WriteLine(" RPT Plotter C# (.NET 8) - Full Parity Self-Test Suite");
             Console.WriteLine("=================================================================");
 
             ColumnarDataFrame df = GenerateComprehensiveDataset(5_000);
             Console.WriteLine($"[PASS] 1. Generated 5,000-row dataset with {df.DoubleColumnNames.Count} numeric columns.");
 
+            // 2. ExpressionEngine: SplitTopLevel, backtick columns, sci-notation, FIX-05 NaN masking, multi-pair scatter
+            var split1 = ExpressionEngine.SplitTopLevel("A, mean(A, B), `Space Col`*2");
+            if (split1.Count != 3 || split1[0] != "A" || split1[1] != "mean(A, B)" || split1[2] != "`Space Col`*2")
+                throw new InvalidOperationException($"SplitTopLevel mismatch: {string.Join(" | ", split1)}");
+
+            ColumnarDataFrame dfExpr = new ColumnarDataFrame(6);
+            dfExpr.SetStringColumn("GroupName", new[] { "G1", "G1", "G1", "G2", "G2", "G2" });
+            dfExpr.SetStringColumn("Lot", new[] { "L1", "L1", "L1", "L2", "L2", "L2" });
+            dfExpr.SetStringColumn("Wafer", new[] { "1", "1", "1", "2", "2", "2" });
+            dfExpr.SetStringColumn("lot_wafer", new[] { "L1_1", "L1_1", "L1_1", "L2_2", "L2_2", "L2_2" });
+            dfExpr.SetStringColumn("Site", new[] { "1", "2", "3", "1", "2", "3" });
+            dfExpr.SetDoubleColumn("Space Col", new[] { 10.0, 20.0, 30.0, double.NaN, double.NaN, double.NaN });
+            dfExpr.SetDoubleColumn("B", new[] { 1.0, double.NaN, 3.0, double.NaN, double.NaN, double.NaN });
+
+            double[] btRes = ExpressionEngine.EvaluateExpression(dfExpr, "`Space Col`*1e-1 + 2", 1.0, false);
+            if (Math.Abs(btRes[0] - 3.0) > 1e-9 || !double.IsNaN(btRes[3]))
+                throw new InvalidOperationException("Backtick / sci-notation evaluation failed.");
+
+            double[] nanMaskRes = ExpressionEngine.EvaluateExpression(dfExpr, "mean(`Space Col`)", 1.0, false);
+            if (Math.Abs(nanMaskRes[0] - 20.0) > 1e-9 || !double.IsNaN(nanMaskRes[3]))
+                throw new InvalidOperationException("FIX-05 all-NaN wafer broadcast masking failed.");
+
+            double[] multiNanRes = ExpressionEngine.EvaluateExpression(dfExpr, "median(`Space Col`, B)", 1.0, false);
+            if (double.IsNaN(multiNanRes[0]) || !double.IsNaN(multiNanRes[3]))
+                throw new InvalidOperationException("FIX-05 multi-column all-NaN masking failed.");
+
+            ColumnarDataFrame mpDf = ExpressionEngine.EvaluateMultiPairScatter(df, "A,mean(A)", "B,mean(B)", 1.0, 1.0);
+            if (mpDf.RowCount != df.RowCount * 2 || !mpDf.HasDoubleColumn("x_plot") || !mpDf.HasStringColumn("xy_src"))
+                throw new InvalidOperationException("EvaluateMultiPairScatter failed on A,mean(A).");
+
+            ColumnarDataFrame bjtPairDf = ExpressionEngine.EvaluateMultiPairScatter(df, "0.001,0.01,0.1", "A,B,X", 1.0, 1.0);
+            if (bjtPairDf.RowCount != df.RowCount * 3)
+                throw new InvalidOperationException("EvaluateMultiPairScatter failed on BJT literal-X multi-pair.");
+
             double[] eval1 = ExpressionEngine.EvaluateExpression(df, "median(A,B)", 1.0, useWaferMedian: true);
             if (eval1.Length != df.RowCount || double.IsNaN(eval1[0]))
                 throw new InvalidOperationException("Expression evaluation failed.");
-            Console.WriteLine($"[PASS] 2. ExpressionEngine + Wafer Median + Multi-Col median(A,B): sample={eval1[0]:F4}");
+            Console.WriteLine($"[PASS] 2. ExpressionEngine (SplitTopLevel, Backticks, FIX-05 NaN, Multi-XY={mpDf.RowCount} rows, BJT-XY={bjtPairDf.RowCount} rows): sample={eval1[0]:F4}");
 
+            // 3. Sequential XY IQR + Group IQR + OLS Regression
             int[][] gBuckets = df.GetOrBuildGroupBucketIndex(out string[] gNames);
             double[] xCol = df.GetDoubleColumn("X");
             double[] yCol = df.GetDoubleColumn("Y");
+            bool[] seqIqr = QuickStats.FilterIqrSequentialXY(xCol, yCol, 3.0);
+            bool[] constIqr = QuickStats.FilterIqr1D(new[] { 5.0, 5.0, 5.0, double.NaN }, null, 1.5);
+            if (!constIqr[0] || !constIqr[2] || constIqr[3])
+                throw new InvalidOperationException("IQR spread==0 retention failed.");
             bool[] iqrMask = QuickStats.FilterIqr2DByGroup(xCol, yCol, gBuckets, 5.0);
             RegressionResult reg = QuickStats.ComputeLinearRegression(xCol, yCol, false, false);
-            Console.WriteLine($"[PASS] 3. IQR Filter & OLS Regression: Slope={reg.Slope:F2}, R={reg.R:F4}, p={reg.PValue:E2}");
+            Console.WriteLine($"[PASS] 3. Sequential XY IQR ({seqIqr.Count(v => v)}/{seqIqr.Length}) & Group IQR ({iqrMask.Count(v => v)}) & OLS: Slope={reg.Slope:F2}, R={reg.R:F4}");
 
+            // 4. BoxStats & NPP Quantile
             BoxStatsSummary bStats = QuickStats.ComputeBoxStats(yCol);
             double z977 = QuickStats.NormalPpf(0.97725);
             Console.WriteLine($"[PASS] 4. BoxStats & NPP Quantile: Med={bStats.Median:F2}, Z(97.7%)={z977:F2}");
 
+            // 5. WaferMap IDW + ShotCoord WaferMap
             WaferMapGroupResult wm = WaferMapEngine.ComputeGroupWaferMap(
                 gNames[0],
                 df.GetDoubleColumn("x_coord"),
@@ -402,31 +446,173 @@ namespace RptPlotterCs
                 yCol,
                 df.GetStringColumn("Site"),
                 gridResolution: 150);
-            Console.WriteLine($"[PASS] 5. WaferMap 150x150 IDW & Radius Plot: Dies={wm.Dies.Count}, Grid={wm.GridSize}x{wm.GridSize}");
+            WaferMapGroupResult wmShot = WaferMapEngine.ComputeGroupWaferMapFromShotCoords(
+                "G1",
+                new[] { 0.0, 1.0, -1.0 },
+                new[] { 0.0, 1.0, 0.0 },
+                new[] { 26.0, 26.0, 26.0 },
+                new[] { 32.0, 32.0, 32.0 },
+                new[] { 2.0, 2.0, 2.0 },
+                new[] { -3.0, -3.0, -3.0 },
+                new[] { 10.0, 12.0, 8.0 },
+                new[] { "1", "2", "3" },
+                aggMethod: "median",
+                gridResolution: 80);
+            DiePoint die1 = wmShot.Dies.First(d => d.SiteLabel == "2");
+            if (wmShot.Dies.Count != 3 || Math.Abs(die1.Xmm - 28.0) > 1e-6 || Math.Abs(die1.Ymm - 29.0) > 1e-6 || Math.Abs(die1.StepXmm - 26.0) > 1e-6)
+                throw new InvalidOperationException("ShotCoord WaferMap coordinate transform mismatch.");
+            Console.WriteLine($"[PASS] 5. WaferMap IDW (Dies={wm.Dies.Count}, Grid={wm.GridSize}) & ShotCoord Map (Die2=({die1.Xmm:F0},{die1.Ymm:F0}), Step={die1.StepXmm}x{die1.StepYmm})");
 
+            // 6. Radius Center/Edge Grouping
             ColumnarDataFrame dfClone = df.Clone();
             dfClone.ApplyRadiusGrouping(100.0);
             dfClone.GetOrBuildGroupBucketIndex(out string[] splitGroups);
             Console.WriteLine($"[PASS] 6. Radius Center/Edge Grouping: Groups expanded from {gNames.Length} to {splitGroups.Length}");
 
+            // 7. Domain Engines + Centered R^2 MM Fitting
             var wellIndex = DeviceAndWellEngine.BuildWellIsoIndex(df);
             var ndeRecs = DeviceAndWellEngine.ParseNdeColumns(df);
             var vccRecs = DeviceAndWellEngine.ParseThruVccAndSramColumns(df);
             var wlRecs = DeviceAndWellEngine.ParseNoFinWlColumns(df);
             var mmPairs = MismatchEngine.BuildMmPairs(df, out _);
             var mmPts = MismatchEngine.CalculateMm(df, mmPairs);
+            var fitPts = mmPts.Where(p => p.Group == "G1" && p.Item == "Vtlgm" && p.Mos == "NMOS").ToList();
+            MmFitRecord mmFitOrigin = MismatchEngine.FitMmCoefficient("G1", "NMOS", "Vtlgm", fitPts, throughOrigin: true);
+            MmFitRecord mmFitFree = MismatchEngine.FitMmCoefficient("G1", "NMOS", "Vtlgm", fitPts, throughOrigin: false);
+            if (double.IsNaN(mmFitOrigin.R2) || double.IsNaN(mmFitFree.R2) || mmFitOrigin.FitPoints < 2)
+                throw new InvalidOperationException("MismatchEngine centered R^2 fit failed.");
             var capSpecs = CapAnalysisEngine.ParseCapColumns(df, out _);
             var capRows = CapAnalysisEngine.ComputeCapTrends(df, capSpecs, "L", CapAggMode.WaferMedianThenGroupMedian);
-            Console.WriteLine($"[PASS] 7. Domain Engines: WellRules={wellIndex.Count}, NDE={ndeRecs.Count}, ThruVcc/SRAM={vccRecs.Count}, W/L={wlRecs.Count}, MMPairs={mmPairs.Count} (SigmaPts={mmPts.Count}), CAPCols={capSpecs.Count} (Trends={capRows.Count})");
+            Console.WriteLine($"[PASS] 7. Domain Engines: WellRules={wellIndex.Count}, NDE={ndeRecs.Count}, ThruVcc/SRAM={vccRecs.Count}, W/L={wlRecs.Count}, MMPairs={mmPairs.Count} (R²_orig={mmFitOrigin.R2:F3}, R²_free={mmFitFree.R2:F3}), CAP={capSpecs.Count}");
 
             string tempDir = Path.Combine(Path.GetTempPath(), "RptPlotterCs_SelfTest");
             Directory.CreateDirectory(tempDir);
+
+            // 8. Apache Parquet (PAR1) Round-Trip
+            string pqPath = Path.Combine(tempDir, "roundtrip.parquet");
+            WatFileParsers.ExportDataFrame(dfExpr, pqPath);
+            byte[] magic = new byte[4];
+            using (FileStream fs = File.OpenRead(pqPath)) fs.Read(magic, 0, 4);
+            if (Encoding.ASCII.GetString(magic) != "PAR1")
+                throw new InvalidOperationException("Exported .parquet does not have PAR1 Apache Parquet header.");
+            ColumnarDataFrame pqLoaded = WatFileParsers.LoadDataFile(pqPath);
+            double pqVal1 = pqLoaded.HasDoubleColumn("Space Col") ? pqLoaded.GetDoubleColumn("Space Col")[1] : -999;
+            double pqVal3 = pqLoaded.HasDoubleColumn("Space Col") ? pqLoaded.GetDoubleColumn("Space Col")[3] : -999;
+            string pqGrp4 = pqLoaded.HasStringColumn("GroupName") ? pqLoaded.GetStringColumn("GroupName")[4] : "<missing>";
+            if (pqLoaded.RowCount != dfExpr.RowCount
+                || Math.Abs(pqVal1 - 20.0) > 1e-9
+                || !double.IsNaN(pqVal3)
+                || pqGrp4 != "G2")
+                throw new InvalidOperationException($"Apache Parquet round-trip mismatch: rows={pqLoaded.RowCount}, val1={pqVal1}, val3={pqVal3}, grp4='{pqGrp4}', sCols=[{string.Join(",", pqLoaded.StringColumnNames)}], dCols=[{string.Join(",", pqLoaded.DoubleColumnNames)}].");
+            Console.WriteLine($"[PASS] 8. Apache Parquet (PAR1) round-trip verified ({new FileInfo(pqPath).Length:N0} bytes, {pqLoaded.RowCount} rows).");
+
+            // 9. Company RPT / LONG / AD5 Parsers
+            string rptPath = Path.Combine(tempDir, "sample_company.rpt");
+            File.WriteAllText(rptPath,
+                "LOT=L99999.1\n" +
+                "*** WAFER 05\t1\t2\n" +
+                "1\tVTSN\t0.312\t0.325\n" +
+                "2\tIONDN\t615.2\t604.8\n",
+                Encoding.UTF8);
+            ColumnarDataFrame rptDf = WatFileParsers.LoadDataFile(rptPath);
+            if (rptDf.RowCount != 2 || rptDf.GetStringColumn("Lot")[0] != "L99999.1" || Math.Abs(rptDf.GetDoubleColumn("VTSN")[1] - 0.325) > 1e-9)
+                throw new InvalidOperationException($"Company RPT parser failed: rows={rptDf.RowCount}");
+
+            string longPath = Path.Combine(tempDir, "AHC1Y_sample.long");
+            File.WriteAllText(longPath,
+                "<Lot_ID> : L88888.2\n" +
+                "No./DataType Parameter <1-1>(5,6) <1-2>(6,6)\n" +
+                "1 VTSN 0.41 0.42\n" +
+                "2 IONDN 520.5 518.0\n",
+                Encoding.UTF8);
+            ColumnarDataFrame longDf = WatFileParsers.LoadDataFile(longPath);
+            double[] longIond = longDf.GetDoubleColumn("IONDN");
+            if (longDf.RowCount != 2 || longDf.GetStringColumn("Lot")[0] != "L88888.2"
+                || !longIond.Any(v => Math.Abs(v - 520.5) < 1e-9)
+                || !longIond.Any(v => Math.Abs(v - 518.0) < 1e-9))
+                throw new InvalidOperationException($"Company LONG parser failed: rows={longDf.RowCount}");
+
+            string ad5Path = Path.Combine(tempDir, "AHC1Y_sample.ad5");
+            File.WriteAllText(ad5Path,
+                "#HS\nline1\nline2\nline3\nL77777.3\n" +
+                "#SN\n03\nVTSN\n" +
+                "#SV 6\n" +
+                "5\n6\n0.35\n" +
+                "6\n6\n0.36\n" +
+                "#SN\n03\nIONDN\n" +
+                "#SV 6\n" +
+                "5\n6\n610.0\n" +
+                "6\n6\n605.0\n",
+                Encoding.UTF8);
+            ColumnarDataFrame ad5Df = WatFileParsers.LoadDataFile(ad5Path);
+            double[] ad5Vts = ad5Df.GetDoubleColumn("VTSN");
+            if (ad5Df.RowCount != 2 || ad5Df.GetStringColumn("Lot")[0] != "L77777.3"
+                || !ad5Vts.Any(v => Math.Abs(v - 0.35) < 1e-9)
+                || !ad5Vts.Any(v => Math.Abs(v - 0.36) < 1e-9))
+                throw new InvalidOperationException($"Company AD5 parser failed: rows={ad5Df.RowCount}");
+            Console.WriteLine($"[PASS] 9. Company RPT ({rptDf.RowCount}r), LONG ({longDf.RowCount}r), AD5 ({ad5Df.RowCount}r) parsers verified.");
+
+            // 10. Settings CSV blank-title preservation (FIX-19) & BJT multi-XY settings
+            string blankSetPath = Path.Combine(tempDir, "settings_blank.csv");
+            File.WriteAllText(blankSetPath,
+                "x_col,y_col,title,layout_type\n" +
+                "A,B,First Plot,1\n" +
+                ",,,\n" +
+                "X,Y,After Blank,2\n",
+                Encoding.UTF8);
+            var blankRows = WatFileParsers.LoadSettingsCsv(blankSetPath);
+            if (blankRows.Count != 3 || blankRows[0].IsBlankRow || !blankRows[1].IsBlankRow || blankRows[2].LayoutType != 2)
+                throw new InvalidOperationException("LoadSettingsCsv FIX-19 blank-row preservation failed.");
+
+            string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+            string bjtSettingsPath = Path.Combine(repoRoot, "plot_settings_bjt.csv");
+            int bjtRowCount = 0;
+            if (File.Exists(bjtSettingsPath))
+            {
+                var bjtRows = WatFileParsers.LoadSettingsCsv(bjtSettingsPath);
+                bjtRowCount = bjtRows.Count;
+                if (bjtRowCount == 0) throw new InvalidOperationException("plot_settings_bjt.csv loaded 0 rows.");
+            }
+            Console.WriteLine($"[PASS] 10. Settings CSV FIX-19 blank-row check passed (real plot_settings_bjt.csv rows={bjtRowCount}).");
+
+            // 11. Summary Table PPTX (default + real Summarytable.csv if available) & Layout-grouped Image PPTX
             string summaryPptx = Path.Combine(tempDir, "Test_Summary.pptx");
             PptxExporter.ExportSummaryTablePptx(summaryPptx, df);
-            Console.WriteLine($"[PASS] 8. Native OpenXML Summary Table PPTX generated ({new FileInfo(summaryPptx).Length:N0} bytes).");
+            string realSummaryCsv = Path.Combine(repoRoot, "test_data", "Summarytable.csv");
+            string realDataCsv = Path.Combine(repoRoot, "test_data", "measurements.csv");
+            if (File.Exists(realSummaryCsv) && File.Exists(realDataCsv))
+            {
+                ColumnarDataFrame realDf = WatFileParsers.LoadDataFile(realDataCsv);
+                string realSumPptx = Path.Combine(tempDir, "Test_RealSummary.pptx");
+                PptxExporter.ExportSummaryTablePptx(realSumPptx, realDf, realSummaryCsv);
+                using ZipArchive zSum = ZipFile.OpenRead(realSumPptx);
+                if (zSum.Entries.Count(e => e.FullName.StartsWith("ppt/slides/slide") && e.FullName.EndsWith(".xml")) < 1)
+                    throw new InvalidOperationException("Real Summarytable.csv PPTX produced 0 slides.");
+            }
+
+            // Minimal valid 1x1 PNG for Layout-grouped Image PPTX test
+            byte[] png1x1 = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+            string imgPptx = Path.Combine(tempDir, "Test_LayoutImages.pptx");
+            var imgItems = new List<PptSlideImageItem>
+            {
+                new PptSlideImageItem { Title = "Plot 1", PngBytes = png1x1, LayoutType = 1 },
+                new PptSlideImageItem { Title = "Plot 2", PngBytes = png1x1, LayoutType = 1 },
+                new PptSlideImageItem { Title = "Plot 3", PngBytes = png1x1, LayoutType = 2 },
+                new PptSlideImageItem { Title = "Plot 4", PngBytes = png1x1, LayoutType = 4 }
+            };
+            PptxExporter.ExportImagePptxByLayout(imgPptx, "Test Deck", imgItems);
+            int imgSlideCount;
+            using (ZipArchive zImg = ZipFile.OpenRead(imgPptx))
+            {
+                imgSlideCount = zImg.Entries.Count(e => e.FullName.StartsWith("ppt/slides/slide") && e.FullName.EndsWith(".xml"));
+            }
+            // Expected: 1 TOC slide + 1 slide for layout "1" (2 images) + 1 slide for layout "2" + 1 slide for layout "4" = 4 slides
+            if (imgSlideCount != 4)
+                throw new InvalidOperationException($"ExportImagePptxByLayout expected 4 slides (TOC + 3 layout runs), got {imgSlideCount}.");
+            Console.WriteLine($"[PASS] 11. OpenXML PPTX Exporters verified: Summary ({new FileInfo(summaryPptx).Length:N0}B) & Layout-Grouped Image PPTX ({imgSlideCount} slides, {new FileInfo(imgPptx).Length:N0}B).");
 
             Console.WriteLine("=================================================================");
-            Console.WriteLine(" ALL SELF-TESTS PASSED SUCCESSFULLY!");
+            Console.WriteLine(" ALL 11 PARITY SELF-TEST SUITES PASSED SUCCESSFULLY!");
             Console.WriteLine("=================================================================");
             return 0;
         }

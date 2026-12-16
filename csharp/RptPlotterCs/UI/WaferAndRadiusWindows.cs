@@ -240,9 +240,20 @@ namespace RptPlotterCs.UI
             float fontSize = float.TryParse(_txtFontSize.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out float fVal) ? Math.Clamp(fVal, 5f, 18f) : 8f;
             int dec = int.TryParse(_txtDecimals.Text, out int dVal) ? Math.Clamp(dVal, 0, 6) : 2;
 
-            double[] vals = ExpressionEngine.EvaluateExpression(_df, expr, factor, false);
-            double[] xCoords = _df.GetDoubleColumn("x_coord");
-            double[] yCoords = _df.GetDoubleColumn("y_coord");
+            string plotColKey = useY ? "y_plot" : "x_plot";
+            double[] vals = _df.HasDoubleColumn(plotColKey)
+                ? _df.GetDoubleColumn(plotColKey)
+                : ExpressionEngine.EvaluateExpression(_df, expr, factor, false);
+            bool hasShotCols = _df.HasDoubleColumn("SHOT_X") && _df.HasDoubleColumn("SHOT_Y") &&
+                               _df.HasDoubleColumn("X_step") && _df.HasDoubleColumn("Y_step");
+            double[]? shotX = hasShotCols ? _df.GetDoubleColumn("SHOT_X") : null;
+            double[]? shotY = hasShotCols ? _df.GetDoubleColumn("SHOT_Y") : null;
+            double[]? stepX = hasShotCols ? _df.GetDoubleColumn("X_step") : null;
+            double[]? stepY = hasShotCols ? _df.GetDoubleColumn("Y_step") : null;
+            double[]? offX = _df.HasDoubleColumn("offset_X") ? _df.GetDoubleColumn("offset_X") : null;
+            double[]? offY = _df.HasDoubleColumn("offset_Y") ? _df.GetDoubleColumn("offset_Y") : null;
+            double[] xCoords = _df.HasDoubleColumn("x_coord") ? _df.GetDoubleColumn("x_coord") : new double[_df.RowCount];
+            double[] yCoords = _df.HasDoubleColumn("y_coord") ? _df.GetDoubleColumn("y_coord") : new double[_df.RowCount];
             string[] sites = _df.GetStringColumn("Site");
             int[][] groupBuckets = _df.GetOrBuildGroupBucketIndex(out string[] groupNames);
 
@@ -274,22 +285,48 @@ namespace RptPlotterCs.UI
             {
                 string gName = groupNames[g];
                 int[] rIdx = groupBuckets[g];
-                double[] gx = new double[rIdx.Length];
-                double[] gy = new double[rIdx.Length];
                 double[] gv = new double[rIdx.Length];
                 string[] gs = new string[rIdx.Length];
 
-                for (int i = 0; i < rIdx.Length; i++)
+                WaferMapGroupResult res;
+                if (hasShotCols && shotX != null && shotY != null && stepX != null && stepY != null)
                 {
-                    int row = rIdx[i];
-                    gx[i] = xCoords[row];
-                    gy[i] = yCoords[row];
-                    gv[i] = vals[row];
-                    gs[i] = sites[row];
+                    double[] gsx = new double[rIdx.Length];
+                    double[] gsy = new double[rIdx.Length];
+                    double[] gstx = new double[rIdx.Length];
+                    double[] gsty = new double[rIdx.Length];
+                    double[] gox = new double[rIdx.Length];
+                    double[] goy = new double[rIdx.Length];
+                    for (int i = 0; i < rIdx.Length; i++)
+                    {
+                        int row = rIdx[i];
+                        gsx[i] = shotX[row];
+                        gsy[i] = shotY[row];
+                        gstx[i] = stepX[row];
+                        gsty[i] = stepY[row];
+                        gox[i] = offX != null ? offX[row] : 0.0;
+                        goy[i] = offY != null ? offY[row] : 0.0;
+                        gv[i] = vals[row];
+                        gs[i] = sites[row];
+                    }
+                    res = WaferMapEngine.ComputeGroupWaferMapFromShotCoords(
+                        gName, gsx, gsy, gstx, gsty, gox, goy, gv, gs, aggMethod: "median", gridResolution: 150, idwPower: power);
                 }
-
-                WaferMapGroupResult res = WaferMapEngine.ComputeGroupWaferMap(
-                    gName, gx, gy, gv, gs, aggMethod: "median", gridResolution: 150, idwPower: power);
+                else
+                {
+                    double[] gx = new double[rIdx.Length];
+                    double[] gy = new double[rIdx.Length];
+                    for (int i = 0; i < rIdx.Length; i++)
+                    {
+                        int row = rIdx[i];
+                        gx[i] = xCoords[row];
+                        gy[i] = yCoords[row];
+                        gv[i] = vals[row];
+                        gs[i] = sites[row];
+                    }
+                    res = WaferMapEngine.ComputeGroupWaferMap(
+                        gName, gx, gy, gv, gs, aggMethod: "median", gridResolution: 150, idwPower: power);
+                }
                 _lastResults.Add(res);
                 if (res.Stats.Count > 0)
                 {
@@ -356,7 +393,9 @@ namespace RptPlotterCs.UI
             string fmt = $"F{decimals}";
             foreach (DiePoint die in res.Dies)
             {
-                var rect = plt.Add.Rectangle(die.Xmm - 13.0, die.Xmm + 13.0, die.Ymm - 13.0, die.Ymm + 13.0);
+                double halfW = Math.Max(4.0, die.StepXmm / 2.0);
+                double halfH = Math.Max(4.0, die.StepYmm / 2.0);
+                var rect = plt.Add.Rectangle(die.Xmm - halfW, die.Xmm + halfW, die.Ymm - halfH, die.Ymm + halfH);
                 rect.LineColor = ScottPlot.Colors.Black.WithAlpha(160);
                 rect.LineWidth = 0.8f;
                 rect.FillColor = ScottPlot.Colors.Transparent;
@@ -567,9 +606,13 @@ namespace RptPlotterCs.UI
             Text = $"Radius Trend - {label}";
             bool useLog = _chkLogY.Checked;
 
-            double[] vals = ExpressionEngine.EvaluateExpression(_df, expr, factor, false);
+            string plotColKey = useY ? "y_plot" : "x_plot";
+            double[] vals = _df.HasDoubleColumn(plotColKey)
+                ? _df.GetDoubleColumn(plotColKey)
+                : ExpressionEngine.EvaluateExpression(_df, expr, factor, false);
             double[] radii = _df.ComputeRadiusColumn();
             int[][] groupBuckets = _df.GetOrBuildGroupBucketIndex(out string[] groupNames);
+            float fsize = float.TryParse(_txtFontSize.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out float fs) ? Math.Max(6f, fs) : 9f;
 
             for (int g = 0; g < groupNames.Length; g++)
             {
@@ -640,9 +683,32 @@ namespace RptPlotterCs.UI
                 }
             }
 
+            // Draw Target / SPEC horizontal reference lines matching Python wafer.py:451-461
+            string targetStr = useY ? _state.TargetYRaw : _state.TargetXRaw;
+            var tVals = RptConstants.ParseCommaFloatsKeepNaN(targetStr);
+            for (int pIdx = 0; pIdx < Math.Min(3, tVals.Count); pIdx++)
+            {
+                double fv = tVals[pIdx];
+                if (double.IsNaN(fv)) continue;
+                if (useLog)
+                {
+                    fv = Math.Abs(fv);
+                    if (fv <= 0) continue;
+                    fv = Math.Log10(fv);
+                }
+                var hl = plt.Add.HorizontalLine(fv);
+                hl.Color = ScottPlot.Colors.Red.WithAlpha(200);
+                hl.LineWidth = 1.2f;
+                if (pIdx != 1) hl.LinePattern = ScottPlot.LinePattern.Dashed;
+            }
+
+            if (useLog) ScottPlotHelpers.ApplyLog10TickFormatter(plt.Axes.Left);
+            else ScottPlotHelpers.ApplyLinearTickFormatter(plt.Axes.Left);
+
             plt.Title($"{label} vs. Radius");
             plt.XLabel("Radius (mm)");
-            plt.YLabel(useLog ? $"Log10(|{label}|)" : label);
+            plt.YLabel(label);
+            plt.Legend.FontSize = fsize;
             plt.ShowLegend();
             plt.Axes.AutoScale();
             _formsPlot.Refresh();

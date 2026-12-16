@@ -111,6 +111,7 @@ namespace RptPlotterCs.Core
         public string CornerXRaw { get; set; } = "";
         public string CornerYRaw { get; set; } = "";
         public int LayoutType { get; set; } = 3;
+        public bool IsBlankRow { get; set; }
     }
 
     public sealed class SpecEntry
@@ -149,7 +150,9 @@ namespace RptPlotterCs.Core
         public bool FilterIqr { get; set; } = true;
         public double IqrK { get; set; } = 5.0;
         public double ScatterSize { get; set; } = 60.0;
-        public bool ShowRegression { get; set; } = true;
+        public bool ShowMarkerEdge { get; set; } = true;
+        public bool ShowFliers { get; set; } = true;
+        public bool ShowRegression { get; set; } = false;
         public bool HideFormula { get; set; }
         public bool UseWaferMedian { get; set; }
         public bool RadiusGroupEnabled { get; set; }
@@ -165,12 +168,20 @@ namespace RptPlotterCs.Core
         public double LSL { get; set; } = double.NaN;
         public string TargetXRaw { get; set; } = "";
         public string TargetYRaw { get; set; } = "";
+        public string TargetColorHex { get; set; } = "#00FF00"; // lime
         public bool DoCorner { get; set; }
         public string CornerX { get; set; } = "";
         public string CornerY { get; set; } = "";
         public string CornerName { get; set; } = "";
+        public string[] CornerBoxColors { get; set; } = new[] { "#FF0000", "#808080", "#808080" };
+        public double[] CornerBoxWidths { get; set; } = new[] { 2.0, 2.0, 2.0 };
         public Dictionary<string, string> GroupPaletteHex { get; set; } = new Dictionary<string, string>(StringComparer.Ordinal);
         public List<string> ColorList { get; set; } = new List<string>(RptConstants.DefaultColors);
+
+        // Last plotted filtered DataFrame (matching Python PlotState.df_merged for right-click sub-charts)
+        public ColumnarDataFrame? LastPlottedDf { get; set; }
+        public string LastXSrcName { get; set; } = "";
+        public string LastYSrcName { get; set; } = "";
 
         public string GetGroupColorHex(string groupName, int groupIndex)
         {

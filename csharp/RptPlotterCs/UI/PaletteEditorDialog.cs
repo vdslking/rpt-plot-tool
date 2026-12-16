@@ -89,6 +89,8 @@ namespace RptPlotterCs.UI
 
         private void ResetDefaults()
         {
+            _state.GroupPaletteHex.Clear();
+            _state.ColorList = new List<string>(RptConstants.DefaultColors);
             for (int i = 0; i < _grid.Rows.Count; i++)
             {
                 string defHex = RptConstants.DefaultColors[i % RptConstants.DefaultColors.Length];

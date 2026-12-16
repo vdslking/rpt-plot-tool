@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Security;
 using System.Text;
 using RptPlotterCs.Core;
@@ -14,17 +15,18 @@ namespace RptPlotterCs.Exporters
     {
         public string Title = "";
         public string Category = "";
+        public int LayoutType = 1; // 1=2x3, 2=2x2, 3=1x2, 4=2x4, 5=1x4, 6=3x3
         public byte[] PngBytes = Array.Empty<byte>();
     }
 
-    public sealed class SummaryTableRowSpec
+    public sealed class SummaryTableGroupSpec
     {
-        public string Category = "";
-        public string SubItem = "";
-        public string Unit = "";
-        public string Expression = "";
-        public double Factor = 1.0;
-        public double Target = double.NaN;
+        public string TableNumber = "1";
+        public string TitleText = "WAT Summary Table";
+        public string MosHeader = "MOS";
+        public List<string[]> RowLabels = new List<string[]>();
+        public List<string> Expressions = new List<string>();
+        public List<double> Factors = new List<double>();
     }
 
     public static class PptxExporter
@@ -40,17 +42,65 @@ namespace RptPlotterCs.Exporters
             int colsPerSlide = 3,
             int rowsPerSlide = 2)
         {
-            if (File.Exists(outputPptxPath)) File.Delete(outputPptxPath);
-
+            // Group into pages with fixed (rowsPerSlide, colsPerSlide)
+            var pages = new List<(int rows, int cols, List<PptSlideImageItem> pageItems)>();
             int perSlide = Math.Max(1, colsPerSlide * rowsPerSlide);
-            List<List<PptSlideImageItem>> pages = new List<List<PptSlideImageItem>>();
             for (int i = 0; i < items.Count; i += perSlide)
             {
                 int count = Math.Min(perSlide, items.Count - i);
-                pages.Add(items.GetRange(i, count));
+                pages.Add((rowsPerSlide, colsPerSlide, items.GetRange(i, count)));
+            }
+            WriteImagePagesPptx(outputPptxPath, deckTitle, items, pages);
+        }
+
+        /// <summary>
+        /// Exports images grouped by consecutive LayoutType (1=2x3, 2=2x2, 3=1x2, 4=2x4, 5=1x4, 6=3x3),
+        /// matching Python exports.export_ppt_action().
+        /// </summary>
+        public static void ExportImagePptxByLayout(
+            string outputPptxPath,
+            string deckTitle,
+            List<PptSlideImageItem> items)
+        {
+            var batches = new List<(int layoutType, List<PptSlideImageItem> batch)>();
+            int? curLayout = null;
+            List<PptSlideImageItem>? curBatch = null;
+
+            foreach (var item in items)
+            {
+                int lt = RptConstants.LayoutGridMap.ContainsKey(item.LayoutType) ? item.LayoutType : 3;
+                if (curLayout == null || curLayout.Value != lt)
+                {
+                    curLayout = lt;
+                    curBatch = new List<PptSlideImageItem>();
+                    batches.Add((lt, curBatch));
+                }
+                curBatch!.Add(item);
             }
 
-            // Slide 1 is always "Fig menu" TOC slide, followed by image grid slides
+            var pages = new List<(int rows, int cols, List<PptSlideImageItem> pageItems)>();
+            foreach (var (lt, batch) in batches)
+            {
+                var (rows, cols) = RptConstants.LayoutGridMap.TryGetValue(lt, out var rc) ? rc : (1, 2);
+                int perSlide = Math.Max(1, rows * cols);
+                for (int i = 0; i < batch.Count; i += perSlide)
+                {
+                    int count = Math.Min(perSlide, batch.Count - i);
+                    pages.Add((rows, cols, batch.GetRange(i, count)));
+                }
+            }
+
+            WriteImagePagesPptx(outputPptxPath, deckTitle, items, pages);
+        }
+
+        private static void WriteImagePagesPptx(
+            string outputPptxPath,
+            string deckTitle,
+            List<PptSlideImageItem> allItems,
+            List<(int rows, int cols, List<PptSlideImageItem> pageItems)> pages)
+        {
+            if (File.Exists(outputPptxPath)) File.Delete(outputPptxPath);
+
             int totalSlides = 1 + Math.Max(1, pages.Count);
 
             using FileStream fs = new FileStream(outputPptxPath, FileMode.Create, FileAccess.Write);
@@ -59,31 +109,34 @@ namespace RptPlotterCs.Exporters
             WriteCommonPackageParts(zip, totalSlides);
 
             // Slide 1: "Fig menu" Table of Contents slide
-            List<string[]> tocRows = new List<string[]>();
-            tocRows.Add(new[] { "No.", "Category", "Plot Title", "Slide #" });
-            for (int i = 0; i < items.Count; i++)
+            var tocRows = new List<string[]> { new[] { "No.", "Category", "Plot Title", "Slide #" } };
+            int globalNo = 1;
+            for (int p = 0; p < pages.Count; p++)
             {
-                int slideNo = 2 + (i / perSlide);
-                tocRows.Add(new[]
+                int slideNo = p + 2;
+                foreach (var it in pages[p].pageItems)
                 {
-                    (i + 1).ToString(CultureInfo.InvariantCulture),
-                    items[i].Category,
-                    items[i].Title,
-                    $"Slide {slideNo}"
-                });
+                    tocRows.Add(new[]
+                    {
+                        (globalNo++).ToString(CultureInfo.InvariantCulture),
+                        it.Category,
+                        it.Title,
+                        $"Slide {slideNo}"
+                    });
+                }
             }
-            if (items.Count == 0)
+            if (allItems.Count == 0)
             {
                 tocRows.Add(new[] { "1", "Default", "No plots generated", "Slide 2" });
             }
 
-            string slide1Xml = BuildTableSlideXml($"Fig menu - {deckTitle}", tocRows, highlightDiffColumns: false);
+            string slide1Xml = BuildSimpleTableSlideXml($"Fig menu - {deckTitle}", tocRows, highlightDiffColumns: false, footerText: "");
             WriteZipText(zip, "ppt/slides/slide1.xml", slide1Xml);
             WriteZipText(zip, "ppt/slides/_rels/slide1.xml.rels", BuildSlideRelsXml(Array.Empty<string>()));
 
             if (pages.Count == 0)
             {
-                string emptySlideXml = BuildTableSlideXml("Plot Summary", tocRows, highlightDiffColumns: false);
+                string emptySlideXml = BuildSimpleTableSlideXml("Plot Summary", tocRows, highlightDiffColumns: false, footerText: "");
                 WriteZipText(zip, "ppt/slides/slide2.xml", emptySlideXml);
                 WriteZipText(zip, "ppt/slides/_rels/slide2.xml.rels", BuildSlideRelsXml(Array.Empty<string>()));
                 return;
@@ -93,8 +146,8 @@ namespace RptPlotterCs.Exporters
             for (int p = 0; p < pages.Count; p++)
             {
                 int slideNumber = p + 2;
-                List<PptSlideImageItem> pageItems = pages[p];
-                List<string> mediaFileNames = new List<string>();
+                var (rows, cols, pageItems) = pages[p];
+                var mediaFileNames = new List<string>();
 
                 for (int k = 0; k < pageItems.Count; k++)
                 {
@@ -104,115 +157,127 @@ namespace RptPlotterCs.Exporters
                 }
 
                 string slideTitle = $"{deckTitle} ({p + 1}/{pages.Count})";
-                string slideXml = BuildImageGridSlideXml(slideTitle, pageItems, colsPerSlide, rowsPerSlide);
+                string slideXml = BuildImageGridSlideXml(slideTitle, pageItems, cols, rows);
                 WriteZipText(zip, $"ppt/slides/slide{slideNumber}.xml", slideXml);
                 WriteZipText(zip, $"ppt/slides/_rels/slide{slideNumber}.xml.rels", BuildSlideRelsXml(mediaFileNames));
             }
         }
 
+        /// <summary>
+        /// Exports Summary Table PPTX matching Python summary_layout.py:
+        /// - Supports Python Summarytable.csv schema (Table Number, table name, Dataframe Column name, Device, MOS Type)
+        /// - Also supports legacy 2-6 column CSV and automatic fallback
+        /// - Horizontal pagination (maxGroupsPerPage) + Vertical pagination (maxRowsPerSlide)
+        /// - Vertical label merging (first 3 label cols), Diff.% / Diff. yellow highlighting, page footers.
+        /// </summary>
         public static void ExportSummaryTablePptx(
             string outputPptxPath,
             ColumnarDataFrame df,
             string? summaryTemplateCsvPath = null,
             bool useWaferMedian = true,
-            int maxRowsPerSlide = 14)
+            int maxRowsPerSlide = 14,
+            int maxGroupsPerPage = 8)
         {
             if (File.Exists(outputPptxPath)) File.Delete(outputPptxPath);
 
-            List<SummaryTableRowSpec> rowSpecs = LoadOrBuildSummarySpecs(df, summaryTemplateCsvPath);
+            List<SummaryTableGroupSpec> tableGroups = LoadOrBuildSummaryGroupSpecs(df, summaryTemplateCsvPath);
             int[][] groupBuckets = df.GetOrBuildGroupBucketIndex(out string[] groupNames);
+            if (groupNames.Length == 0)
+                groupNames = new[] { "All" };
 
-            // Build header row: Category | Item | Unit | Target | Group0 | Group1 | Diff.% (G1 vs G0) ...
-            List<string> header = new List<string> { "Category", "Parameter", "Unit", "Target" };
-            for (int g = 0; g < groupNames.Length; g++)
+            var generatedSlideXmls = new List<string>();
+
+            foreach (var grpSpec in tableGroups)
             {
-                header.Add(groupNames[g]);
-                if (g > 0)
-                {
-                    header.Add($"Diff.% ({groupNames[g]})");
-                }
-            }
+                if (grpSpec.RowLabels.Count == 0) continue;
 
-            List<string[]> allDataRows = new List<string[]>();
-            foreach (SummaryTableRowSpec spec in rowSpecs)
-            {
-                double[] eval = ExpressionEngine.EvaluateExpression(df, spec.Expression, spec.Factor, useWaferMedian);
-                double[] grpMedians = new double[groupNames.Length];
+                int rowCount = grpSpec.RowLabels.Count;
+                int labelCount = Math.Max(1, grpSpec.RowLabels.Max(r => r.Length));
+                int mergeCount = Math.Min(3, labelCount);
 
-                for (int g = 0; g < groupNames.Length; g++)
+                // Normalize labels: forward-fill blanks in first mergeCount columns, clearing children on parent change
+                List<string[]> normLabels = NormaliseLabels(grpSpec.RowLabels, labelCount, mergeCount);
+                string[] labelHeaders = BuildHeaderLabels(grpSpec.RowLabels[0], labelCount);
+
+                // Compute group medians using independent ExpressionEngine
+                double[,] vals = new double[rowCount, groupNames.Length];
+                for (int r = 0; r < rowCount; r++)
                 {
-                    int[] rIdx = groupBuckets[g];
-                    double[] valid = new double[rIdx.Length];
-                    int vc = 0;
-                    for (int i = 0; i < rIdx.Length; i++)
+                    string expr = grpSpec.Expressions[r];
+                    double factor = grpSpec.Factors[r];
+                    for (int g = 0; g < groupNames.Length; g++)
                     {
-                        double v = eval[rIdx[i]];
-                        if (!double.IsNaN(v) && !double.IsInfinity(v)) valid[vc++] = v;
-                    }
-                    grpMedians[g] = vc > 0 ? QuickStats.MedianInPlace(valid.AsSpan(0, vc)) : double.NaN;
-                }
-
-                List<string> rowCells = new List<string>
-                {
-                    spec.Category,
-                    spec.SubItem,
-                    spec.Unit,
-                    double.IsNaN(spec.Target) ? "-" : spec.Target.ToString("G5", CultureInfo.InvariantCulture)
-                };
-
-                double refVal = grpMedians.Length > 0 ? grpMedians[0] : double.NaN;
-                for (int g = 0; g < groupNames.Length; g++)
-                {
-                    double m = grpMedians[g];
-                    rowCells.Add(double.IsNaN(m) ? "N/A" : m.ToString("G5", CultureInfo.InvariantCulture));
-                    if (g > 0)
-                    {
-                        if (!double.IsNaN(m) && !double.IsNaN(refVal) && Math.Abs(refVal) > 1e-15)
-                        {
-                            double diffPct = ((m - refVal) / Math.Abs(refVal)) * 100.0;
-                            rowCells.Add(diffPct.ToString("+0.0;-0.0;0.0", CultureInfo.InvariantCulture) + "%");
-                        }
-                        else
-                        {
-                            rowCells.Add("-");
-                        }
+                        vals[r, g] = g < groupBuckets.Length
+                            ? ExpressionEngine.EvaluateSummaryMedian(df, expr, groupBuckets[g], factor)
+                            : double.NaN;
                     }
                 }
-                allDataRows.Add(rowCells.ToArray());
+
+                // Horizontal & vertical pagination matching Python summary_layout.py
+                int gPerPage = Math.Max(1, maxGroupsPerPage);
+                int hPages = (int)Math.Ceiling(groupNames.Length / (double)gPerPage);
+                int vPages = (int)Math.Ceiling(rowCount / (double)Math.Max(1, maxRowsPerSlide));
+
+                for (int hIdx = 0; hIdx < hPages; hIdx++)
+                {
+                    int gStart = hIdx * gPerPage;
+                    int gEnd = Math.Min(groupNames.Length, gStart + gPerPage);
+                    int pageGCount = gEnd - gStart;
+
+                    for (int vIdx = 0; vIdx < vPages; vIdx++)
+                    {
+                        int rStart = vIdx * maxRowsPerSlide;
+                        int rEnd = Math.Min(rowCount, rStart + maxRowsPerSlide);
+
+                        string footer =
+                            $"Group {gStart + 1}–{gEnd}/{groupNames.Length}  " +
+                            $"Rows {rStart + 1}–{rEnd}/{rowCount}  " +
+                            $"Columns page {hIdx + 1}/{hPages}  " +
+                            $"Rows page {vIdx + 1}/{vPages}";
+
+                        string slideXml = BuildSummaryLayoutSlideXml(
+                            grpSpec.TitleText,
+                            grpSpec.MosHeader,
+                            labelHeaders,
+                            normLabels,
+                            grpSpec.Expressions,
+                            groupNames,
+                            vals,
+                            gStart,
+                            gEnd,
+                            rStart,
+                            rEnd,
+                            mergeCount,
+                            footer);
+                        generatedSlideXmls.Add(slideXml);
+                    }
+                }
             }
 
-            // Paginate vertically
-            List<List<string[]>> slideTables = new List<List<string[]>>();
-            for (int i = 0; i < allDataRows.Count; i += maxRowsPerSlide)
+            if (generatedSlideXmls.Count == 0)
             {
-                var page = new List<string[]> { header.ToArray() };
-                int count = Math.Min(maxRowsPerSlide, allDataRows.Count - i);
-                for (int k = 0; k < count; k++) page.Add(allDataRows[i + k]);
-                slideTables.Add(page);
-            }
-            if (slideTables.Count == 0)
-            {
-                slideTables.Add(new List<string[]> { header.ToArray() });
+                generatedSlideXmls.Add(BuildSimpleTableSlideXml(
+                    "WAT Summary Table",
+                    new List<string[]> { new[] { "Info" }, new[] { "No valid summary data" } },
+                    highlightDiffColumns: false,
+                    footerText: ""));
             }
 
             using FileStream fs = new FileStream(outputPptxPath, FileMode.Create, FileAccess.Write);
             using ZipArchive zip = new ZipArchive(fs, ZipArchiveMode.Create);
 
-            WriteCommonPackageParts(zip, slideTables.Count);
-
-            for (int s = 0; s < slideTables.Count; s++)
+            WriteCommonPackageParts(zip, generatedSlideXmls.Count);
+            for (int s = 0; s < generatedSlideXmls.Count; s++)
             {
                 int slideNo = s + 1;
-                string title = $"WAT Summary Table ({slideNo}/{slideTables.Count})";
-                string slideXml = BuildTableSlideXml(title, slideTables[s], highlightDiffColumns: true);
-                WriteZipText(zip, $"ppt/slides/slide{slideNo}.xml", slideXml);
+                WriteZipText(zip, $"ppt/slides/slide{slideNo}.xml", generatedSlideXmls[s]);
                 WriteZipText(zip, $"ppt/slides/_rels/slide{slideNo}.xml.rels", BuildSlideRelsXml(Array.Empty<string>()));
             }
         }
 
-        private static List<SummaryTableRowSpec> LoadOrBuildSummarySpecs(ColumnarDataFrame df, string? csvPath)
+        private static List<SummaryTableGroupSpec> LoadOrBuildSummaryGroupSpecs(ColumnarDataFrame df, string? csvPath)
         {
-            var list = new List<SummaryTableRowSpec>();
+            var result = new List<SummaryTableGroupSpec>();
             if (!string.IsNullOrEmpty(csvPath) && File.Exists(csvPath))
             {
                 using StreamReader sr = WatFileParsers.OpenReaderWithFallbackEncoding(csvPath);
@@ -220,50 +285,345 @@ namespace RptPlotterCs.Exporters
                 if (!string.IsNullOrWhiteSpace(headerLine))
                 {
                     List<string> headers = WatFileParsers.ParseCsvRow(headerLine);
+                    var hMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < headers.Count; i++)
+                    {
+                        string k = headers[i].Trim();
+                        if (!hMap.ContainsKey(k)) hMap[k] = i;
+                    }
+
+                    bool isPythonMultiLabel = hMap.ContainsKey("table name") && hMap.ContainsKey("Dataframe Column name");
+                    var byTableNum = new Dictionary<string, SummaryTableGroupSpec>(StringComparer.Ordinal);
+                    var tableOrder = new List<string>();
+
                     string? line;
                     while ((line = sr.ReadLine()) != null)
                     {
                         if (string.IsNullOrWhiteSpace(line)) continue;
                         List<string> cols = WatFileParsers.ParseCsvRow(line);
-                        if (cols.Count < 2) continue;
-                        string cat = cols[0].Trim();
-                        string item = cols.Count > 1 ? cols[1].Trim() : cat;
-                        string expr = cols.Count > 2 && !string.IsNullOrWhiteSpace(cols[2]) ? cols[2].Trim() : item;
-                        string unit = cols.Count > 3 ? cols[3].Trim() : "";
-                        double factor = (cols.Count > 4 && double.TryParse(cols[4], NumberStyles.Float, CultureInfo.InvariantCulture, out double fv)) ? fv : 1.0;
-                        double target = (cols.Count > 5 && double.TryParse(cols[5], NumberStyles.Float, CultureInfo.InvariantCulture, out double tv)) ? tv : double.NaN;
-                        list.Add(new SummaryTableRowSpec
+
+                        string GetCol(string name) =>
+                            hMap.TryGetValue(name, out int idx) && idx < cols.Count ? cols[idx].Trim() : "";
+
+                        if (isPythonMultiLabel)
                         {
-                            Category = string.IsNullOrEmpty(cat) ? "WAT" : cat,
-                            SubItem = item,
-                            Expression = expr,
-                            Unit = unit,
-                            Factor = factor,
-                            Target = target
-                        });
+                            string tNum = GetCol("Table Number");
+                            if (string.IsNullOrEmpty(tNum)) tNum = "1";
+                            string expr = GetCol("Dataframe Column name");
+                            if (string.IsNullOrEmpty(expr) || string.Equals(expr, "nan", StringComparison.OrdinalIgnoreCase))
+                                continue;
+
+                            string rawTableName = GetCol("table name");
+                            string[] lbls = rawTableName.Split(',').Select(s => s.Trim()).ToArray();
+                            string dev = GetCol("Device");
+                            string mos = GetCol("MOS Type");
+
+                            if (!byTableNum.TryGetValue(tNum, out var spec))
+                            {
+                                spec = new SummaryTableGroupSpec
+                                {
+                                    TableNumber = tNum,
+                                    TitleText = !string.IsNullOrEmpty(dev) ? dev : "WAT Summary Table",
+                                    MosHeader = !string.IsNullOrEmpty(mos) ? mos : "MOS"
+                                };
+                                byTableNum[tNum] = spec;
+                                tableOrder.Add(tNum);
+                            }
+                            else
+                            {
+                                if (spec.TitleText == "WAT Summary Table" && !string.IsNullOrEmpty(dev))
+                                    spec.TitleText = dev;
+                                if (spec.MosHeader == "MOS" && !string.IsNullOrEmpty(mos))
+                                    spec.MosHeader = mos;
+                            }
+
+                            spec.RowLabels.Add(lbls);
+                            spec.Expressions.Add(expr);
+                            spec.Factors.Add(1.0);
+                        }
+                        else if (cols.Count >= 2)
+                        {
+                            string cat = cols[0].Trim();
+                            string item = cols[1].Trim();
+                            string expr = cols.Count > 2 && !string.IsNullOrWhiteSpace(cols[2]) ? cols[2].Trim() : item;
+                            string unit = cols.Count > 3 ? cols[3].Trim() : "";
+                            double factor = (cols.Count > 4 && double.TryParse(cols[4], NumberStyles.Float, CultureInfo.InvariantCulture, out double fv)) ? fv : 1.0;
+                            string tgt = cols.Count > 5 ? cols[5].Trim() : "";
+
+                            if (!byTableNum.TryGetValue("1", out var spec))
+                            {
+                                spec = new SummaryTableGroupSpec { TableNumber = "1", TitleText = "WAT Summary Table", MosHeader = "Expr" };
+                                byTableNum["1"] = spec;
+                                tableOrder.Add("1");
+                            }
+                            spec.RowLabels.Add(new[] { string.IsNullOrEmpty(cat) ? "WAT" : cat, item, unit, tgt });
+                            spec.Expressions.Add(expr);
+                            spec.Factors.Add(factor);
+                        }
                     }
+
+                    foreach (string tn in tableOrder)
+                        result.Add(byTableNum[tn]);
                 }
             }
 
-            if (list.Count > 0) return list;
+            if (result.Count > 0) return result;
 
-            // Auto-populate from available numeric columns
+            // Auto-populate fallback from available numeric columns
+            var autoSpec = new SummaryTableGroupSpec
+            {
+                TableNumber = "1",
+                TitleText = "WAT Summary Table",
+                MosHeader = "Expr"
+            };
             foreach (string col in df.DoubleColumnNames)
             {
-                if (col == "x_coord" || col == "y_coord" || col == "Radius (mm)") continue;
+                if (col == "x_coord" || col == "y_coord" || col == "Radius (mm)" ||
+                    col == "SHOT_X" || col == "SHOT_Y" || col == "X_step" || col == "Y_step" ||
+                    col == "offset_X" || col == "offset_Y")
+                    continue;
                 string cat = col.Contains("_") ? col.Split('_')[0] : "Device";
-                list.Add(new SummaryTableRowSpec
-                {
-                    Category = cat,
-                    SubItem = col,
-                    Expression = col,
-                    Unit = "",
-                    Factor = 1.0,
-                    Target = double.NaN
-                });
-                if (list.Count >= 40) break;
+                autoSpec.RowLabels.Add(new[] { cat, col, "", "-" });
+                autoSpec.Expressions.Add(col);
+                autoSpec.Factors.Add(1.0);
+                if (autoSpec.RowLabels.Count >= 40) break;
             }
-            return list;
+            result.Add(autoSpec);
+            return result;
+        }
+
+        private static List<string[]> NormaliseLabels(List<string[]> rows, int labelCount, int mergeCount)
+        {
+            var result = new List<string[]>(rows.Count);
+            string[] active = new string[mergeCount];
+            Array.Fill(active, "");
+
+            foreach (var orig in rows)
+            {
+                string[] lbls = new string[labelCount];
+                for (int c = 0; c < labelCount; c++)
+                    lbls[c] = c < orig.Length ? (orig[c] ?? "").Trim() : "";
+
+                for (int c = 0; c < mergeCount; c++)
+                {
+                    if (!string.IsNullOrEmpty(lbls[c]))
+                    {
+                        active[c] = lbls[c];
+                        for (int child = c + 1; child < mergeCount; child++)
+                            active[child] = "";
+                    }
+                    else
+                    {
+                        lbls[c] = active[c];
+                    }
+                }
+                result.Add(lbls);
+            }
+            return result;
+        }
+
+        private static string[] BuildHeaderLabels(string[] firstRow, int count)
+        {
+            string combined = string.Join(",", firstRow);
+            string[] headers;
+            if (count >= 7)
+                headers = new[] { "LV", "V", "ITEM", "Unit", "LSL", "TGT", "USL" };
+            else if (count == 6)
+                headers = new[] { "", "ITEM", "Unit", "LSL", "TGT", "USL" };
+            else if (count == 5)
+                headers = new[] { "LV", "V", "ITEM", "Unit", "TGT" };
+            else if (count == 4)
+                headers = new[] { "Category", "ITEM", "Unit", "TGT" };
+            else
+                headers = new string[count];
+
+            if (count >= 7 && combined.Contains("RS_M1_.045/.045", StringComparison.Ordinal))
+                headers = new[] { "", "ITEM", "Unit", "LSL", "TGT", "USL", "Corner" };
+            if (count == 4 && combined.Contains("RthN_p043_25p65_LV_N_Sal", StringComparison.Ordinal))
+                headers = new[] { "", "ITEM", "TGT", "Corner" };
+
+            string[] res = new string[count];
+            for (int i = 0; i < count; i++)
+                res[i] = i < headers.Length ? (headers[i] ?? "") : "";
+            return res;
+        }
+
+        private static (string text, bool highlight) FormatSummaryValue(double val, string[] labels)
+        {
+            if (double.IsNaN(val) || double.IsInfinity(val))
+                return ("", false);
+
+            bool hasDiffPct = false;
+            bool hasDiff = false;
+            for (int i = 1; i < Math.Min(5, labels.Length); i++)
+            {
+                if (string.Equals(labels[i], "Diff.%", StringComparison.OrdinalIgnoreCase)) hasDiffPct = true;
+                else if (string.Equals(labels[i], "Diff.", StringComparison.OrdinalIgnoreCase)) hasDiff = true;
+            }
+            if (hasDiffPct)
+                return ((val * 100.0).ToString("F2", CultureInfo.InvariantCulture) + "%", true);
+            if (hasDiff)
+                return (val.ToString("G2", CultureInfo.InvariantCulture), true);
+            return (val.ToString("G4", CultureInfo.InvariantCulture), false);
+        }
+
+        private static string BuildSummaryLayoutSlideXml(
+            string titleText,
+            string mosHeader,
+            string[] labelHeaders,
+            List<string[]> normLabels,
+            List<string> expressions,
+            string[] groupNames,
+            double[,] values,
+            int gStart,
+            int gEnd,
+            int rStart,
+            int rEnd,
+            int mergeCount,
+            string footerText)
+        {
+            int labelCount = labelHeaders.Length;
+            int pageGCount = gEnd - gStart;
+            int pageRows = rEnd - rStart;
+            int totalCols = labelCount + pageGCount + 1; // +1 for expr column matching Python summary_layout.py
+
+            // Compute vertical merge spans for [0..mergeCount-1] within this page
+            int[,] rowSpans = new int[pageRows, mergeCount]; // >1 = merge origin, 0 = merged continuation, 1 = normal
+            for (int r = 0; r < pageRows; r++)
+                for (int c = 0; c < mergeCount; c++)
+                    rowSpans[r, c] = 1;
+
+            for (int c = 0; c < mergeCount; c++)
+            {
+                int start = 0;
+                while (start < pageRows)
+                {
+                    int end = start + 1;
+                    while (end < pageRows && SamePrefix(normLabels[rStart + start], normLabels[rStart + end], c + 1))
+                    {
+                        end++;
+                    }
+                    if (!string.IsNullOrEmpty(normLabels[rStart + start][c]) && end - start > 1)
+                    {
+                        rowSpans[start, c] = end - start;
+                        for (int k = start + 1; k < end; k++)
+                            rowSpans[k, c] = 0;
+                    }
+                    start = end;
+                }
+            }
+
+            long marginX = 411480L; // 0.45 in
+            long tableY = 960120L;  // 1.05 in
+            long tableW = SlideWidthEmu - 2 * marginX;
+            long availH = SlideHeightEmu - tableY - 457200L; // 0.50 in bottom
+            long rowH = Math.Min(360000L, availH / Math.Max(1, pageRows + 1));
+            long tableH = rowH * (pageRows + 1);
+
+            // Column widths
+            long exprW = 1463040L; // 1.60 in
+            long labelTotalW = Math.Min((long)(tableW * 0.42), labelCount * 820000L);
+            long singleLabelW = labelTotalW / Math.Max(1, labelCount);
+            long groupAreaW = Math.Max(914400L, tableW - labelTotalW - exprW);
+            long singleGroupW = groupAreaW / Math.Max(1, pageGCount);
+
+            StringBuilder sb = new StringBuilder(16384);
+            sb.Append(@"<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>");
+            sb.Append(@"<p:sld xmlns:a=""http://schemas.openxmlformats.org/drawingml/2006/main"" xmlns:r=""http://schemas.openxmlformats.org/officeDocument/2006/relationships"" xmlns:p=""http://schemas.openxmlformats.org/presentationml/2006/main"">");
+            sb.Append(@"<p:cSld><p:spTree>");
+            sb.Append(@"<p:nvGrpSpPr><p:cNvPr id=""1"" name=""""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>");
+            sb.Append(@"<p:grpSpPr><a:xfrm><a:off x=""0"" y=""0""/><a:ext cx=""0"" cy=""0""/><a:chOff x=""0"" y=""0""/><a:chExt cx=""0"" cy=""0""/></a:xfrm></p:grpSpPr>");
+
+            AppendTextShapeXml(sb, 2, "TitleBox", marginX, 164592L, tableW, 621792L, titleText, 2200, true, "006699");
+
+            sb.Append(@"<p:graphicFrame>");
+            sb.Append(@"<p:nvGraphicFramePr><p:cNvPr id=""3"" name=""SummaryTable""/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp=""1""/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr>");
+            sb.Append($@"<p:xfrm><a:off x=""{marginX}"" y=""{tableY}""/><a:ext cx=""{tableW}"" cy=""{tableH}""/></p:xfrm>");
+            sb.Append(@"<a:graphic><a:graphicData uri=""http://schemas.openxmlformats.org/drawingml/2006/table"">");
+            sb.Append(@"<a:tbl><a:tblPr firstRow=""1"" bandRow=""1""/><a:tblGrid>");
+            for (int c = 0; c < labelCount; c++) sb.Append($@"<a:gridCol w=""{singleLabelW}""/>");
+            for (int c = 0; c < pageGCount; c++) sb.Append($@"<a:gridCol w=""{singleGroupW}""/>");
+            sb.Append($@"<a:gridCol w=""{exprW}""/>");
+            sb.Append(@"</a:tblGrid>");
+
+            int fontPt100 = pageRows <= 12 ? 1100 : 1000;
+
+            // Header row
+            sb.Append($@"<a:tr h=""{rowH}"">");
+            for (int c = 0; c < labelCount; c++)
+                AppendTableCellXml(sb, labelHeaders[c], fontPt100, true, "006699", "FFFFFF", "ctr", 1, false);
+            for (int g = gStart; g < gEnd; g++)
+                AppendTableCellXml(sb, groupNames[g], fontPt100, true, "006699", "FFFFFF", "ctr", 1, false);
+            AppendTableCellXml(sb, mosHeader, fontPt100, true, "006699", "FFFFFF", "ctr", 1, false);
+            sb.Append(@"</a:tr>");
+
+            // Data rows
+            for (int localR = 0; localR < pageRows; localR++)
+            {
+                int srcR = rStart + localR;
+                sb.Append($@"<a:tr h=""{rowH}"">");
+                for (int c = 0; c < labelCount; c++)
+                {
+                    int span = c < mergeCount ? rowSpans[localR, c] : 1;
+                    bool isVMerge = span == 0;
+                    string txt = isVMerge ? "" : normLabels[srcR][c];
+                    AppendTableCellXml(sb, txt, fontPt100, c == 0, "006699", "FFFFFF", "ctr", span > 1 ? span : 1, isVMerge);
+                }
+
+                for (int g = gStart; g < gEnd; g++)
+                {
+                    var (valText, highlight) = FormatSummaryValue(values[srcR, g], normLabels[srcR]);
+                    string bg = highlight ? "FFFFCC" : (srcR % 2 == 0 ? "FFFFFF" : "F2F6FA");
+                    AppendTableCellXml(sb, valText, fontPt100, false, bg, "000000", "ctr", 1, false);
+                }
+
+                AppendTableCellXml(sb, $"{expressions[srcR]} 運算結果", fontPt100, false, "FFFFFF", "000000", "l", 1, false);
+                sb.Append(@"</a:tr>");
+            }
+
+            sb.Append(@"</a:tbl></a:graphicData></a:graphic></p:graphicFrame>");
+
+            if (!string.IsNullOrEmpty(footerText))
+            {
+                AppendTextShapeXml(sb, 4, "FooterBox", marginX, SlideHeightEmu - 320040L, tableW, 201168L, footerText, 900, false, "646464", align: "r");
+            }
+
+            sb.Append(@"</p:spTree></p:cSld>");
+            sb.Append(@"<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>");
+            return sb.ToString();
+        }
+
+        private static bool SamePrefix(string[] a, string[] b, int len)
+        {
+            for (int i = 0; i < len; i++)
+            {
+                if (!string.Equals(a[i], b[i], StringComparison.Ordinal))
+                    return false;
+            }
+            return true;
+        }
+
+        private static void AppendTableCellXml(
+            StringBuilder sb,
+            string text,
+            int fontSize,
+            bool bold,
+            string bgHex,
+            string fgHex,
+            string align,
+            int rowSpan,
+            bool vMerge)
+        {
+            sb.Append("<a:tc");
+            if (rowSpan > 1) sb.Append($@" rowSpan=""{rowSpan}""");
+            if (vMerge) sb.Append(@" vMerge=""1""");
+            sb.Append(">");
+            sb.Append(@"<a:txBody><a:bodyPr/><a:lstStyle/>");
+            sb.Append($@"<a:p><a:pPr algn=""{align}""/>");
+            sb.Append($@"<a:r><a:rPr lang=""en-US"" sz=""{fontSize}"" b=""{(bold ? 1 : 0)}""><a:solidFill><a:srgbClr val=""{fgHex}""/></a:solidFill></a:rPr>");
+            sb.Append($@"<a:t>{SecurityElement.Escape(text)}</a:t></a:r></a:p></a:txBody>");
+            sb.Append($@"<a:tcPr marL=""45720"" marR=""45720"" marT=""22860"" marB=""22860"" anchor=""ctr""><a:solidFill><a:srgbClr val=""{bgHex}""/></a:solidFill></a:tcPr>");
+            sb.Append(@"</a:tc>");
         }
 
         private static string BuildImageGridSlideXml(
@@ -279,7 +639,6 @@ namespace RptPlotterCs.Exporters
             sb.Append(@"<p:nvGrpSpPr><p:cNvPr id=""1"" name=""""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>");
             sb.Append(@"<p:grpSpPr><a:xfrm><a:off x=""0"" y=""0""/><a:ext cx=""0"" cy=""0""/><a:chOff x=""0"" y=""0""/><a:chExt cx=""0"" cy=""0""/></a:xfrm></p:grpSpPr>");
 
-            // Slide Title Banner
             AppendTextShapeXml(sb, 2, "TitleBox", 457200L, 180000L, 11277600L, 480000L, slideTitle, 2200, true, "1B365D");
 
             long marginX = 400000L;
@@ -313,10 +672,11 @@ namespace RptPlotterCs.Exporters
             return sb.ToString();
         }
 
-        private static string BuildTableSlideXml(
+        private static string BuildSimpleTableSlideXml(
             string slideTitle,
             List<string[]> rows,
-            bool highlightDiffColumns)
+            bool highlightDiffColumns,
+            string footerText)
         {
             StringBuilder sb = new StringBuilder(16384);
             sb.Append(@"<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>");
@@ -340,12 +700,8 @@ namespace RptPlotterCs.Exporters
             sb.Append(@"<p:nvGraphicFramePr><p:cNvPr id=""3"" name=""SummaryTable""/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp=""1""/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr>");
             sb.Append($@"<p:xfrm><a:off x=""{tableX}"" y=""{tableY}""/><a:ext cx=""{tableW}"" cy=""{tableH}""/></p:xfrm>");
             sb.Append(@"<a:graphic><a:graphicData uri=""http://schemas.openxmlformats.org/drawingml/2006/table"">");
-            sb.Append(@"<a:tbl><a:tblPr firstRow=""1"" bandRow=""1""/>");
-            sb.Append(@"<a:tblGrid>");
-            for (int c = 0; c < colCount; c++)
-            {
-                sb.Append($@"<a:gridCol w=""{colW}""/>");
-            }
+            sb.Append(@"<a:tbl><a:tblPr firstRow=""1"" bandRow=""1""/><a:tblGrid>");
+            for (int c = 0; c < colCount; c++) sb.Append($@"<a:gridCol w=""{colW}""/>");
             sb.Append(@"</a:tblGrid>");
 
             string[] headerRow = rows[0];
@@ -363,19 +719,15 @@ namespace RptPlotterCs.Exporters
                     string bgHex = isHeader ? "1F4E79" : (isDiffCol ? "FFF2CC" : (r % 2 == 1 ? "F2F4F8" : "FFFFFF"));
                     string fgHex = isHeader ? "FFFFFF" : "111111";
                     int fontSize = isHeader ? 1200 : 1100;
-
-                    sb.Append(@"<a:tc>");
-                    sb.Append(@"<a:txBody><a:bodyPr/><a:lstStyle/>");
-                    sb.Append(@"<a:p><a:pPr algn=""ctr""/>");
-                    sb.Append($@"<a:r><a:rPr lang=""en-US"" sz=""{fontSize}"" b=""{(isHeader ? 1 : 0)}""><a:solidFill><a:srgbClr val=""{fgHex}""/></a:solidFill></a:rPr>");
-                    sb.Append($@"<a:t>{SecurityElement.Escape(cellText)}</a:t></a:r></a:p></a:txBody>");
-                    sb.Append($@"<a:tcPr marL=""45720"" marR=""45720"" marT=""22860"" marB=""22860"" anchor=""ctr""><a:solidFill><a:srgbClr val=""{bgHex}""/></a:solidFill></a:tcPr>");
-                    sb.Append(@"</a:tc>");
+                    AppendTableCellXml(sb, cellText, fontSize, isHeader, bgHex, fgHex, "ctr", 1, false);
                 }
                 sb.Append(@"</a:tr>");
             }
 
             sb.Append(@"</a:tbl></a:graphicData></a:graphic></p:graphicFrame>");
+            if (!string.IsNullOrEmpty(footerText))
+                AppendTextShapeXml(sb, 4, "FooterBox", tableX, SlideHeightEmu - 320040L, tableW, 201168L, footerText, 900, false, "646464", align: "r");
+
             sb.Append(@"</p:spTree></p:cSld>");
             sb.Append(@"<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>");
             return sb.ToString();
@@ -392,12 +744,13 @@ namespace RptPlotterCs.Exporters
             string text,
             int fontSizeHundredthsPt,
             bool bold,
-            string hexColor)
+            string hexColor,
+            string align = "l")
         {
             sb.Append($@"<p:sp>");
             sb.Append($@"<p:nvSpPr><p:cNvPr id=""{id}"" name=""{SecurityElement.Escape(name)}""/><p:cNvSpPr txBox=""1""/><p:nvPr/></p:nvSpPr>");
             sb.Append($@"<p:spPr><a:xfrm><a:off x=""{x}"" y=""{y}""/><a:ext cx=""{w}"" cy=""{h}""/></a:xfrm><a:prstGeom prst=""rect""><a:avLst/></a:prstGeom><a:noFill/></p:spPr>");
-            sb.Append(@"<p:txBody><a:bodyPr wrap=""square""/><a:lstStyle/><a:p>");
+            sb.Append($@"<p:txBody><a:bodyPr wrap=""square""/><a:lstStyle/><a:p><a:pPr algn=""{align}""/>");
             sb.Append($@"<a:r><a:rPr lang=""zh-TW"" altLang=""en-US"" sz=""{fontSizeHundredthsPt}"" b=""{(bold ? 1 : 0)}""><a:solidFill><a:srgbClr val=""{hexColor}""/></a:solidFill></a:rPr>");
             sb.Append($@"<a:t>{SecurityElement.Escape(text)}</a:t></a:r></a:p></p:txBody></p:sp>");
         }
@@ -418,7 +771,6 @@ namespace RptPlotterCs.Exporters
 
         private static void WriteCommonPackageParts(ZipArchive zip, int slideCount)
         {
-            // [Content_Types].xml
             StringBuilder ct = new StringBuilder(2048);
             ct.Append(@"<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>");
             ct.Append(@"<Types xmlns=""http://schemas.openxmlformats.org/package/2006/content-types"">");
@@ -436,14 +788,12 @@ namespace RptPlotterCs.Exporters
             ct.Append(@"</Types>");
             WriteZipText(zip, "[Content_Types].xml", ct.ToString());
 
-            // _rels/.rels
             string rootRels = @"<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>" +
                               @"<Relationships xmlns=""http://schemas.openxmlformats.org/package/2006/relationships"">" +
                               @"<Relationship Id=""rId1"" Type=""http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"" Target=""ppt/presentation.xml""/>" +
                               @"</Relationships>";
             WriteZipText(zip, "_rels/.rels", rootRels);
 
-            // ppt/_rels/presentation.xml.rels
             StringBuilder presRels = new StringBuilder(2048);
             presRels.Append(@"<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>");
             presRels.Append(@"<Relationships xmlns=""http://schemas.openxmlformats.org/package/2006/relationships"">");
@@ -456,7 +806,6 @@ namespace RptPlotterCs.Exporters
             presRels.Append(@"</Relationships>");
             WriteZipText(zip, "ppt/_rels/presentation.xml.rels", presRels.ToString());
 
-            // ppt/presentation.xml
             StringBuilder pres = new StringBuilder(2048);
             pres.Append(@"<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>");
             pres.Append(@"<p:presentation xmlns:a=""http://schemas.openxmlformats.org/drawingml/2006/main"" xmlns:r=""http://schemas.openxmlformats.org/officeDocument/2006/relationships"" xmlns:p=""http://schemas.openxmlformats.org/presentationml/2006/main"">");
@@ -473,7 +822,6 @@ namespace RptPlotterCs.Exporters
             pres.Append(@"</p:presentation>");
             WriteZipText(zip, "ppt/presentation.xml", pres.ToString());
 
-            // ppt/slideLayouts/slideLayout1.xml & rels
             string layoutXml = @"<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>" +
                                @"<p:sldLayout xmlns:a=""http://schemas.openxmlformats.org/drawingml/2006/main"" xmlns:r=""http://schemas.openxmlformats.org/officeDocument/2006/relationships"" xmlns:p=""http://schemas.openxmlformats.org/presentationml/2006/main"" type=""blank"" preserve=""1"">" +
                                @"<p:cSld name=""Blank""><p:spTree><p:nvGrpSpPr><p:cNvPr id=""1"" name=""""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=""0"" y=""0""/><a:ext cx=""0"" cy=""0""/><a:chOff x=""0"" y=""0""/><a:chExt cx=""0"" cy=""0""/></a:xfrm></p:grpSpPr></p:spTree></p:cSld>" +
@@ -486,7 +834,6 @@ namespace RptPlotterCs.Exporters
                                 @"</Relationships>";
             WriteZipText(zip, "ppt/slideLayouts/_rels/slideLayout1.xml.rels", layoutRels);
 
-            // ppt/slideMasters/slideMaster1.xml & rels
             string masterXml = @"<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>" +
                                @"<p:sldMaster xmlns:a=""http://schemas.openxmlformats.org/drawingml/2006/main"" xmlns:r=""http://schemas.openxmlformats.org/officeDocument/2006/relationships"" xmlns:p=""http://schemas.openxmlformats.org/presentationml/2006/main"">" +
                                @"<p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val=""FFFFFF""/></a:solidFill><a:effectLst/></p:bgPr></p:bg><p:spTree><p:nvGrpSpPr><p:cNvPr id=""1"" name=""""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=""0"" y=""0""/><a:ext cx=""0"" cy=""0""/><a:chOff x=""0"" y=""0""/><a:chExt cx=""0"" cy=""0""/></a:xfrm></p:grpSpPr></p:spTree></p:cSld>" +
@@ -501,7 +848,6 @@ namespace RptPlotterCs.Exporters
                                 @"</Relationships>";
             WriteZipText(zip, "ppt/slideMasters/_rels/slideMaster1.xml.rels", masterRels);
 
-            // ppt/theme/theme1.xml
             string themeXml = @"<?xml version=""1.0"" encoding=""UTF-8"" standalone=""yes""?>" +
                               @"<a:theme xmlns:a=""http://schemas.openxmlformats.org/drawingml/2006/main"" name=""Office Theme"">" +
                               @"<a:themeElements>" +

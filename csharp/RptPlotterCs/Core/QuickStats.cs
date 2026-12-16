@@ -174,6 +174,76 @@ namespace RptPlotterCs.Core
             return sorted[lo] + (pos - lo) * (sorted[hi] - sorted[lo]);
         }
 
+        public static bool[] FilterIqr1D(ReadOnlySpan<double> values, bool[]? existingMask, double k = 1.5)
+        {
+            int n = values.Length;
+            bool[] keep = new bool[n];
+            if (n == 0) return keep;
+
+            double[] buf = ArrayPool<double>.Shared.Rent(n);
+            try
+            {
+                int vc = 0;
+                for (int i = 0; i < n; i++)
+                {
+                    if (existingMask != null && !existingMask[i]) continue;
+                    double v = values[i];
+                    if (!double.IsNaN(v) && !double.IsInfinity(v))
+                        buf[vc++] = v;
+                }
+
+                if (vc == 0) return keep;
+
+                Span<double> sorted = buf.AsSpan(0, vc);
+                sorted.Sort();
+                double q1 = QuantileSorted(sorted, 0.25);
+                double q3 = QuantileSorted(sorted, 0.75);
+                double spread = q3 - q1;
+
+                if (spread > 0.0)
+                {
+                    double lo = q1 - k * spread;
+                    double hi = q3 + k * spread;
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (existingMask != null && !existingMask[i]) continue;
+                        double v = values[i];
+                        if (!double.IsNaN(v) && !double.IsInfinity(v) && v >= lo && v <= hi)
+                            keep[i] = true;
+                    }
+                }
+                else
+                {
+                    // Match Python core_fixes.iqr_filter_df: when IQR == 0, keep all finite values
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (existingMask != null && !existingMask[i]) continue;
+                        double v = values[i];
+                        if (!double.IsNaN(v) && !double.IsInfinity(v))
+                            keep[i] = true;
+                    }
+                }
+                return keep;
+            }
+            finally
+            {
+                ArrayPool<double>.Shared.Return(buf);
+            }
+        }
+
+        public static bool[] FilterIqrSequentialXY(double[] x, double[] y, double k = 1.5)
+        {
+            int n = Math.Min(x.Length, y.Length);
+            bool[] finiteBoth = new bool[n];
+            for (int i = 0; i < n; i++)
+            {
+                finiteBoth[i] = !double.IsNaN(x[i]) && !double.IsInfinity(x[i]) &&
+                                !double.IsNaN(y[i]) && !double.IsInfinity(y[i]);
+            }
+            bool[] afterX = FilterIqr1D(x.AsSpan(0, n), finiteBoth, k);
+            return FilterIqr1D(y.AsSpan(0, n), afterX, k);
+        }
+
         public static bool[] FilterIqr2DByGroup(double[] x, double[] y, int[][] groupBuckets, double k = 1.5)
         {
             int n = Math.Min(x.Length, y.Length);

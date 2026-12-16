@@ -51,6 +51,7 @@ namespace RptPlotterCs.UI
         private TextBox _txtYMax = null!;
         private ComboBox _cmbGridAxis = null!;
         private TextBox _txtExportDpi = null!;
+        private ComboBox _cmbKIdx = null!;
 
         private double _autoLimit = 2.0;
 
@@ -188,9 +189,25 @@ namespace RptPlotterCs.UI
                 Padding = new Padding(4, 6, 4, 4)
             };
 
+            actionFlow.Controls.Add(new System.Windows.Forms.Label { Text = "K-chart:", AutoSize = true, Margin = new Padding(2, 7, 2, 0) });
+            _cmbKIdx = new ComboBox { Width = 78, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(2, 3, 8, 0) };
+            var allKPointsInit = DeviceAndWellEngine.ComputeKChartPoints(_df, _settings, _specMap, _state.UseWaferMedian);
+            var kIndices = allKPointsInit.Select(p => p.KIdx).Distinct().OrderBy(s => s).ToArray();
+            if (kIndices.Length == 0) kIndices = new[] { "1" };
+            _cmbKIdx.Items.AddRange(kIndices);
+            _cmbKIdx.SelectedIndex = 0;
+            _cmbKIdx.SelectedIndexChanged += (_, _) =>
+            {
+                string ki = _cmbKIdx.SelectedItem?.ToString() ?? "1";
+                Text = $"K-chart {ki}－圖表編輯器";
+                _txtTitle.Text = $"K-chart {ki}";
+                RenderKChart(initialAutoY: true);
+            };
+            actionFlow.Controls.Add(_cmbKIdx);
+
             Button AddActionBtn(string text, EventHandler onClick)
             {
-                Button b = new Button { Text = text, Width = 115, Height = 30, Margin = new Padding(0, 0, 8, 0) };
+                Button b = new Button { Text = text, Width = 110, Height = 30, Margin = new Padding(0, 0, 8, 0) };
                 b.Click += onClick;
                 actionFlow.Controls.Add(b);
                 return b;
@@ -204,7 +221,7 @@ namespace RptPlotterCs.UI
                 _txtYMax.Text = _autoLimit.ToString("F2", CultureInfo.InvariantCulture);
                 RenderKChart();
             });
-            AddActionBtn("儲存圖片", (_, _) => BoxplotWindow.SavePlotImage(_formsPlot, "KChart"));
+            AddActionBtn("儲存圖片", (_, _) => SaveKChartImage());
             AddActionBtn("複製到剪貼簿", (_, _) => BoxplotWindow.CopyPlotToClipboard(_formsPlot));
             AddActionBtn("關閉", (_, _) => Close());
 
@@ -372,18 +389,42 @@ namespace RptPlotterCs.UI
             RenderKChart();
         }
 
+        private void SaveKChartImage()
+        {
+            double dpi = double.TryParse(_txtExportDpi.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double d) ? Math.Clamp(d, 72.0, 600.0) : 300.0;
+            double scale = dpi / 96.0;
+            int w = (int)Math.Clamp(_formsPlot.Width * scale, 960, 4800);
+            int h = (int)Math.Clamp(_formsPlot.Height * scale, 640, 3200);
+            using SaveFileDialog sfd = new SaveFileDialog
+            {
+                Title = "儲存 K-chart 圖片",
+                Filter = "PNG Image (*.png)|*.png|JPEG Image (*.jpg)|*.jpg|SVG Vector (*.svg)|*.svg",
+                FileName = $"KChart_{_cmbKIdx.SelectedItem ?? "1"}.png"
+            };
+            if (sfd.ShowDialog(this) != DialogResult.OK) return;
+            string ext = System.IO.Path.GetExtension(sfd.FileName).ToLowerInvariant();
+            if (ext == ".svg") _formsPlot.Plot.SaveSvg(sfd.FileName, w, h);
+            else if (ext == ".jpg" || ext == ".jpeg") _formsPlot.Plot.SaveJpeg(sfd.FileName, w, h);
+            else _formsPlot.Plot.SavePng(sfd.FileName, w, h);
+            MessageBox.Show(this, $"已儲存圖片 ({dpi:F0} DPI)：\n{sfd.FileName}", "完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
         private void RenderKChart(bool initialAutoY = false)
         {
             var plt = _formsPlot.Plot;
             plt.Clear();
 
+            string selectedKIdx = _cmbKIdx.SelectedItem?.ToString() ?? "1";
             List<PlotSettingRow> effectiveSettings = _settings.Count > 0 ? _settings : BuildDefaultKChartSettings();
-            List<KChartPoint> kPoints = DeviceAndWellEngine.ComputeKChartPoints(_df, effectiveSettings, _specMap, _state.UseWaferMedian);
-            if (kPoints.Count == 0)
+            List<KChartPoint> allKPoints = DeviceAndWellEngine.ComputeKChartPoints(_df, effectiveSettings, _specMap, _state.UseWaferMedian);
+            if (allKPoints.Count == 0)
             {
                 effectiveSettings = BuildDefaultKChartSettings();
-                kPoints = DeviceAndWellEngine.ComputeKChartPoints(_df, effectiveSettings, _specMap, _state.UseWaferMedian);
+                allKPoints = DeviceAndWellEngine.ComputeKChartPoints(_df, effectiveSettings, _specMap, _state.UseWaferMedian);
             }
+
+            List<KChartPoint> kPoints = allKPoints.Where(p => p.KIdx == selectedKIdx).ToList();
+            if (kPoints.Count == 0) kPoints = allKPoints;
 
             if (kPoints.Count == 0)
             {
@@ -466,13 +507,41 @@ namespace RptPlotterCs.UI
                 for (int i = 0; i < xLabels.Count; i++)
                     ticks[i] = new ScottPlot.Tick(i, xLabels[i]);
                 plt.Axes.Bottom.TickGenerator = new ScottPlot.TickGenerators.NumericManual(ticks);
-
+                float rot = float.TryParse(_txtXTickAngle.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out float ra) ? ra : 45f;
+                plt.Axes.Bottom.TickLabelStyle.Rotation = rot;
+                plt.Axes.Bottom.TickLabelStyle.IsVisible = true;
             }
+            else
+            {
+                plt.Axes.Bottom.TickLabelStyle.IsVisible = false;
+            }
+            plt.Axes.Left.TickLabelStyle.IsVisible = _chkShowYTicks.Checked;
 
+            float titleSize = float.TryParse(_txtTitleSize.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out float tsz) ? Math.Max(6f, tsz) : 14f;
             plt.Title(_txtTitle.Text);
+            plt.Axes.Title.Label.FontSize = titleSize;
+            plt.Axes.Title.Label.Bold = _chkTitleBold.Checked;
+            plt.Axes.Title.Label.ForeColor = ScottPlot.Color.FromHex(_txtTitleColor.Text);
+            if (!string.IsNullOrWhiteSpace(_txtFontFamily.Text))
+                plt.Axes.Title.Label.FontName = _txtFontFamily.Text.Trim();
+
             plt.XLabel(_txtXLabel.Text);
             plt.YLabel(_txtYLabel.Text);
-            if (_chkShowLegend.Checked) plt.ShowLegend();
+
+            string gridAxis = _cmbGridAxis.SelectedItem?.ToString() ?? "both";
+            plt.Grid.IsVisible = gridAxis != "none";
+            plt.Grid.XAxisStyle.IsVisible = gridAxis == "both" || gridAxis == "x";
+            plt.Grid.YAxisStyle.IsVisible = gridAxis == "both" || gridAxis == "y";
+
+            if (_chkShowLegend.Checked)
+            {
+                plt.ShowLegend();
+                plt.Legend.OutlineColor = _chkLegendFrame.Checked ? ScottPlot.Colors.Gray : ScottPlot.Colors.Transparent;
+            }
+            else
+            {
+                plt.HideLegend();
+            }
 
             double yMin = double.TryParse(_txtYMin.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double ym0) ? ym0 : -_autoLimit;
             double yMax = double.TryParse(_txtYMax.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double ym1) ? ym1 : _autoLimit;
@@ -514,30 +583,36 @@ namespace RptPlotterCs.UI
     {
         private readonly ColumnarDataFrame _df;
         private readonly PlotState _state;
+        private readonly Dictionary<string, SpecEntry> _specMap;
         private readonly RadioButton _rbFinMode;
         private readonly RadioButton _rbNoFinMode;
         private readonly ComboBox _cmbFinDevice;
         private readonly ComboBox _cmbNoFinDevice;
         private readonly ComboBox _cmbNoFinTestkey;
         private readonly ComboBox _cmbNoFinSweepMode;
+        private readonly ComboBox _cmbNoFinFixedVal;
         private readonly TextBox _txtNcol;
         private readonly TextBox _txtFontSize;
         private readonly TextBox _txtMarkerSize;
         private readonly CheckBox _chkForceLine;
         private readonly CheckBox _chkLeakageLog;
+        private readonly CheckBox _chkXLog;
+        private readonly FlowLayoutPanel _noFinItemFlow;
+        private readonly Dictionary<string, CheckBox> _noFinItemChecks = new Dictionary<string, CheckBox>(StringComparer.OrdinalIgnoreCase);
         private readonly TableLayoutPanel _plotGrid;
-        private readonly FormsPlot[] _subplots = new FormsPlot[6];
+        private readonly List<FormsPlot> _subplots = new List<FormsPlot>();
         private List<NoFinWlRecord> _noFinRecords = new List<NoFinWlRecord>();
-        private readonly bool _isInitializing;
+        private bool _isInitializing;
 
-        public WlTrendWindow(ColumnarDataFrame df, PlotState state)
+        public WlTrendWindow(ColumnarDataFrame df, PlotState state, Dictionary<string, SpecEntry>? specMap = null)
         {
             _isInitializing = true;
             _df = df;
             _state = state;
+            _specMap = specMap ?? new Dictionary<string, SpecEntry>(StringComparer.OrdinalIgnoreCase);
             Text = "Thru-W/L Trend Charts (Fin 2x3 & No-Fin W/L Sweep)";
-            Width = 1260;
-            Height = 820;
+            Width = 1300;
+            Height = 860;
             StartPosition = FormStartPosition.CenterParent;
 
             _noFinRecords = DeviceAndWellEngine.ParseNoFinWlColumns(_df);
@@ -571,7 +646,7 @@ namespace RptPlotterCs.UI
             if (devs.Length == 0) devs = new[] { "N", "P" };
             _cmbNoFinDevice.Items.AddRange(devs);
             _cmbNoFinDevice.SelectedIndex = 0;
-            _cmbNoFinDevice.SelectedIndexChanged += (_, _) => { if (!_isInitializing) RenderWlTrend(); };
+            _cmbNoFinDevice.SelectedIndexChanged += (_, _) => { if (!_isInitializing) { RefreshNoFinSelectors(); RenderWlTrend(); } };
             topBar.Controls.Add(_cmbNoFinDevice);
 
             topBar.Controls.Add(new System.Windows.Forms.Label { Text = "Type:", AutoSize = true, Margin = new Padding(4, 6, 2, 2) });
@@ -580,15 +655,20 @@ namespace RptPlotterCs.UI
             if (tks.Length == 0) tks = new[] { "DEFAULT" };
             _cmbNoFinTestkey.Items.AddRange(tks);
             _cmbNoFinTestkey.SelectedIndex = 0;
-            _cmbNoFinTestkey.SelectedIndexChanged += (_, _) => { if (!_isInitializing) RenderWlTrend(); };
+            _cmbNoFinTestkey.SelectedIndexChanged += (_, _) => { if (!_isInitializing) { RefreshNoFinSelectors(); RenderWlTrend(); } };
             topBar.Controls.Add(_cmbNoFinTestkey);
 
             topBar.Controls.Add(new System.Windows.Forms.Label { Text = "No-Fin X軸:", AutoSize = true, Margin = new Padding(4, 6, 2, 2) });
-            _cmbNoFinSweepMode = new ComboBox { Width = 140, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(2, 2, 8, 2) };
+            _cmbNoFinSweepMode = new ComboBox { Width = 140, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(2, 2, 6, 2) };
             _cmbNoFinSweepMode.Items.AddRange(new object[] { "固定Width → 畫Length", "固定Length → 畫Width" });
             _cmbNoFinSweepMode.SelectedIndex = 0;
-            _cmbNoFinSweepMode.SelectedIndexChanged += (_, _) => { if (!_isInitializing) RenderWlTrend(); };
+            _cmbNoFinSweepMode.SelectedIndexChanged += (_, _) => { if (!_isInitializing) { RefreshNoFinSelectors(); RenderWlTrend(); } };
             topBar.Controls.Add(_cmbNoFinSweepMode);
+
+            topBar.Controls.Add(new System.Windows.Forms.Label { Text = "固定尺寸(um):", AutoSize = true, Margin = new Padding(4, 6, 2, 2) });
+            _cmbNoFinFixedVal = new ComboBox { Width = 78, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(2, 2, 8, 2) };
+            _cmbNoFinFixedVal.SelectedIndexChanged += (_, _) => { if (!_isInitializing) RenderWlTrend(); };
+            topBar.Controls.Add(_cmbNoFinFixedVal);
 
             topBar.Controls.Add(new System.Windows.Forms.Label { Text = "Legend 欄數:", AutoSize = true, Margin = new Padding(4, 6, 2, 2) });
             _txtNcol = new TextBox { Text = "7", Width = 38, Margin = new Padding(2, 3, 6, 2) };
@@ -610,6 +690,10 @@ namespace RptPlotterCs.UI
             _chkLeakageLog.CheckedChanged += (_, _) => { if (!_isInitializing) RenderWlTrend(); };
             topBar.Controls.Add(_chkLeakageLog);
 
+            _chkXLog = new CheckBox { Text = "No-Fin X軸 Log", Checked = true, AutoSize = true, Margin = new Padding(4, 5, 6, 2) };
+            _chkXLog.CheckedChanged += (_, _) => { if (!_isInitializing) RenderWlTrend(); };
+            topBar.Controls.Add(_chkXLog);
+
             Button btnApply = new Button
             {
                 Text = "套用並重繪",
@@ -621,7 +705,18 @@ namespace RptPlotterCs.UI
             btnApply.Click += (_, _) => RenderWlTrend();
             topBar.Controls.Add(btnApply);
 
-            // Bottom bar: 儲存圖片 | 複製到剪貼簿 | 關閉視窗
+            // Second bar: No-Fin WAT Item multi-select
+            GroupBox itemBox = new GroupBox
+            {
+                Text = "No-Fin WAT Items 勾選",
+                Dock = DockStyle.Top,
+                Height = 52,
+                Padding = new Padding(6, 2, 6, 2)
+            };
+            _noFinItemFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoScroll = true, WrapContents = true };
+            itemBox.Controls.Add(_noFinItemFlow);
+
+            // Bottom bar
             FlowLayoutPanel bottomBar = new FlowLayoutPanel
             {
                 Dock = DockStyle.Bottom,
@@ -643,20 +738,92 @@ namespace RptPlotterCs.UI
                 RowCount = 2,
                 BackColor = System.Drawing.Color.White
             };
-            for (int c = 0; c < 3; c++) _plotGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
-            for (int r = 0; r < 2; r++) _plotGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
-            for (int i = 0; i < 6; i++)
-            {
-                _subplots[i] = new FormsPlot { Dock = DockStyle.Fill };
-                _plotGrid.Controls.Add(_subplots[i], i % 3, i / 3);
-            }
 
             Controls.Add(_plotGrid);
             Controls.Add(bottomBar);
+            Controls.Add(itemBox);
             Controls.Add(topBar);
 
+            RefreshNoFinSelectors();
             _isInitializing = false;
             RenderWlTrend();
+        }
+
+        private void RefreshNoFinSelectors()
+        {
+            bool prevInit = _isInitializing;
+            _isInitializing = true;
+            try
+            {
+                string dev = _cmbNoFinDevice.SelectedItem?.ToString() ?? "N";
+                string tk = _cmbNoFinTestkey.SelectedItem?.ToString() ?? "DEFAULT";
+                bool sweepLength = _cmbNoFinSweepMode.SelectedIndex == 0;
+
+                var filtered = _noFinRecords.Where(r =>
+                    string.Equals(r.Device, dev, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(r.TestkeyType, tk, StringComparison.OrdinalIgnoreCase)).ToList();
+
+                // Populate fixed dimension values (sorted descending so largest is default like Python)
+                var fixedVals = filtered
+                    .Select(r => sweepLength ? r.Width : r.Length)
+                    .Distinct()
+                    .OrderByDescending(v => v)
+                    .ToList();
+                string prevFixed = _cmbNoFinFixedVal.Text;
+                _cmbNoFinFixedVal.Items.Clear();
+                foreach (double fv in fixedVals)
+                    _cmbNoFinFixedVal.Items.Add(fv.ToString("G", CultureInfo.InvariantCulture));
+                if (_cmbNoFinFixedVal.Items.Contains(prevFixed))
+                    _cmbNoFinFixedVal.SelectedItem = prevFixed;
+                else if (_cmbNoFinFixedVal.Items.Count > 0)
+                    _cmbNoFinFixedVal.SelectedIndex = 0;
+
+                // Populate WAT Item checkboxes
+                var items = filtered.Select(r => r.WatItem).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(s => s).ToList();
+                _noFinItemFlow.Controls.Clear();
+                _noFinItemChecks.Clear();
+
+                Button btnAll = new Button { Text = "全選", Width = 48, Height = 22, Margin = new Padding(2) };
+                btnAll.Click += (_, _) => { foreach (var cb in _noFinItemChecks.Values) cb.Checked = true; RenderWlTrend(); };
+                Button btnClr = new Button { Text = "清除", Width = 48, Height = 22, Margin = new Padding(2, 2, 8, 2) };
+                btnClr.Click += (_, _) => { foreach (var cb in _noFinItemChecks.Values) cb.Checked = false; RenderWlTrend(); };
+                _noFinItemFlow.Controls.Add(btnAll);
+                _noFinItemFlow.Controls.Add(btnClr);
+
+                foreach (string it in items)
+                {
+                    CheckBox cb = new CheckBox { Text = it, Checked = true, AutoSize = true, Margin = new Padding(4, 3, 6, 2) };
+                    cb.CheckedChanged += (_, _) => { if (!_isInitializing) RenderWlTrend(); };
+                    _noFinItemChecks[it] = cb;
+                    _noFinItemFlow.Controls.Add(cb);
+                }
+            }
+            finally
+            {
+                _isInitializing = prevInit;
+            }
+        }
+
+        private void EnsureGridSubplots(int count, int cols)
+        {
+            int c = Math.Max(1, cols);
+            int r = Math.Max(1, (int)Math.Ceiling(count / (double)c));
+            _plotGrid.SuspendLayout();
+            _plotGrid.Controls.Clear();
+            _subplots.Clear();
+            _plotGrid.ColumnCount = c;
+            _plotGrid.RowCount = r;
+            _plotGrid.ColumnStyles.Clear();
+            _plotGrid.RowStyles.Clear();
+            for (int ci = 0; ci < c; ci++) _plotGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / c));
+            for (int ri = 0; ri < r; ri++) _plotGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100f / r));
+            for (int i = 0; i < count; i++)
+            {
+                var fp = new FormsPlot { Dock = DockStyle.Fill };
+                _subplots.Add(fp);
+                _plotGrid.Controls.Add(fp, i % c, i / c);
+            }
+            _plotGrid.ResumeLayout();
         }
 
         private void RenderWlTrend()
@@ -679,6 +846,7 @@ namespace RptPlotterCs.UI
 
         private void RenderFinMode(string[] groupNames, int[][] groupBuckets, float markerSize, bool forceLine, bool logIof)
         {
+            EnsureGridSubplots(6, 3);
             string devType = _cmbFinDevice.SelectedItem?.ToString() ?? "NMOS_uLVT";
             Text = $"{devType} Thru-W/L Trend Charts";
 
@@ -807,6 +975,9 @@ namespace RptPlotterCs.UI
             if (!isLMode && (isIon || isIof)) yLabel += " (Norm per Fin)";
             if (isIof && logIof) yLabel = $"Log10({yLabel})";
 
+            if (isIof && logIof) ScottPlotHelpers.ApplyLog10TickFormatter(plt.Axes.Left);
+            else ScottPlotHelpers.ApplyLinearTickFormatter(plt.Axes.Left);
+
             plt.Title(titleName);
             plt.YLabel(yLabel);
             plt.ShowLegend();
@@ -819,23 +990,33 @@ namespace RptPlotterCs.UI
             string dev = _cmbNoFinDevice.SelectedItem?.ToString() ?? "N";
             string tk = _cmbNoFinTestkey.SelectedItem?.ToString() ?? "DEFAULT";
             bool sweepLength = _cmbNoFinSweepMode.SelectedIndex == 0;
+            bool xLog = _chkXLog.Checked;
             Text = $"No-Fin Thru W/L Trend Charts | Device={dev} | Type={tk}";
 
             var filtered = _noFinRecords.Where(r =>
                 string.Equals(r.Device, dev, StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(r.TestkeyType, tk, StringComparison.OrdinalIgnoreCase)).ToList();
 
-            var items = filtered.Select(r => r.WatItem).Distinct(StringComparer.OrdinalIgnoreCase).Take(6).ToList();
+            var items = _noFinItemChecks.Where(kv => kv.Value.Checked).Select(kv => kv.Key).ToList();
+            if (items.Count == 0)
+            {
+                EnsureGridSubplots(1, 1);
+                _subplots[0].Plot.Title("請勾選至少一個 WAT Item");
+                _subplots[0].Refresh();
+                return;
+            }
 
-            for (int i = 0; i < 6; i++)
+            int cols = Math.Min(3, items.Count);
+            EnsureGridSubplots(items.Count, cols);
+
+            double selectedFixed = double.TryParse(_cmbNoFinFixedVal.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double sfv)
+                ? sfv
+                : double.NaN;
+
+            for (int i = 0; i < items.Count; i++)
             {
                 var plt = _subplots[i].Plot;
                 plt.Clear();
-                if (i >= items.Count)
-                {
-                    _subplots[i].Refresh();
-                    continue;
-                }
 
                 string item = items[i];
                 var itemRecs = filtered.Where(r => string.Equals(r.WatItem, item, StringComparison.OrdinalIgnoreCase)).ToList();
@@ -845,9 +1026,9 @@ namespace RptPlotterCs.UI
                     continue;
                 }
 
-                double fixedVal = sweepLength
-                    ? itemRecs.Max(r => r.Width)
-                    : itemRecs.Max(r => r.Length);
+                double fixedVal = !double.IsNaN(selectedFixed)
+                    ? selectedFixed
+                    : (sweepLength ? itemRecs.Max(r => r.Width) : itemRecs.Max(r => r.Length));
 
                 var geomRecs = itemRecs.Where(r =>
                     Math.Abs((sweepLength ? r.Width : r.Length) - fixedVal) < 1e-6).ToList();
@@ -887,7 +1068,8 @@ namespace RptPlotterCs.UI
                         double med = QuickStats.MedianInPlace(valid.AsSpan(0, vc));
                         if (isIof && logIof) med = Math.Log10(Math.Max(1e-18, med));
                         double xVal = sweepLength ? rec.Length : rec.Width;
-                        pts.Add((xVal, med));
+                        if (xLog && xVal <= 0) continue;
+                        pts.Add((xLog ? Math.Log10(xVal) : xVal, med));
                     }
 
                     if (pts.Count == 0) continue;
@@ -902,6 +1084,36 @@ namespace RptPlotterCs.UI
                     sp.LineWidth = forceLine ? 1.6f : 1.0f;
                     sp.LegendText = gName;
                 }
+
+                // Draw SPEC Target points/lines from specMap if available for this geometry
+                List<double> specXs = new List<double>();
+                List<double> specTs = new List<double>();
+                foreach (var rec in geomRecs.OrderBy(r => sweepLength ? r.Length : r.Width))
+                {
+                    if (_specMap.TryGetValue(rec.Column, out SpecEntry? spec) && !double.IsNaN(spec.Target))
+                    {
+                        double xv = sweepLength ? rec.Length : rec.Width;
+                        double tv = spec.Target;
+                        if (isIof && logIof) { tv = Math.Abs(tv); if (tv <= 0) continue; tv = Math.Log10(tv); }
+                        if (xLog && xv <= 0) continue;
+                        specXs.Add(xLog ? Math.Log10(xv) : xv);
+                        specTs.Add(tv);
+                    }
+                }
+                if (specXs.Count > 0)
+                {
+                    var spT = plt.Add.Scatter(specXs.ToArray(), specTs.ToArray());
+                    spT.Color = ScottPlot.Colors.Black;
+                    spT.MarkerShape = ScottPlot.MarkerShape.FilledTriangleUp;
+                    spT.MarkerSize = 8;
+                    spT.LinePattern = ScottPlot.LinePattern.Dashed;
+                    spT.LegendText = "SPEC Target";
+                }
+
+                if (xLog) ScottPlotHelpers.ApplyLog10TickFormatter(plt.Axes.Bottom);
+                else ScottPlotHelpers.ApplyLinearTickFormatter(plt.Axes.Bottom);
+                if (isIof && logIof) ScottPlotHelpers.ApplyLog10TickFormatter(plt.Axes.Left);
+                else ScottPlotHelpers.ApplyLinearTickFormatter(plt.Axes.Left);
 
                 string fixedDesc = sweepLength ? $"Width={fixedVal:G}um" : $"Length={fixedVal:G}um";
                 plt.Title($"{item} ({fixedDesc})");

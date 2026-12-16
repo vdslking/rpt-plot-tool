@@ -16,15 +16,27 @@ namespace RptPlotterCs.UI
         private readonly PlotState _state;
         private readonly Dictionary<string, Dictionary<string, List<WellIsoItem>>> _index;
         private readonly ComboBox _cmbRule;
+        private readonly TabControl _nb;
+        private readonly TabPage _tabChart;
         private readonly Dictionary<string, CheckBox> _groupChecks = new Dictionary<string, CheckBox>(StringComparer.Ordinal);
         private readonly ComboBox _cmbStatMode;
         private readonly CheckBox _chkAbs;
+        private readonly CheckBox _chkSplitByHue;
+        private readonly CheckBox _chkConnectMedian;
+        private readonly CheckBox _chkShowBoxes;
+        private readonly CheckBox _chkStatN;
+        private readonly CheckBox _chkStatMed;
+        private readonly CheckBox _chkStatStd;
+        private readonly NumericUpDown _numStatYPct;
+        private readonly NumericUpDown _numStatFont;
+        private readonly NumericUpDown _numXRot;
+        private readonly CheckBox _chkWrapXLabel;
         private readonly Dictionary<string, CheckBox> _measureChecks = new Dictionary<string, CheckBox>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, CheckBox> _logChecks = new Dictionary<string, CheckBox>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, TextBox> _specBoxes = new Dictionary<string, TextBox>(StringComparer.OrdinalIgnoreCase);
         private readonly TableLayoutPanel _subplotGrid;
         private readonly DataGridView _statGrid;
-        private readonly bool _isInitializing;
+        private bool _isInitializing;
 
         public WellIsolationWindow(ColumnarDataFrame df, PlotState state)
         {
@@ -34,11 +46,10 @@ namespace RptPlotterCs.UI
             _index = DeviceAndWellEngine.BuildWellIsoIndex(_df);
 
             Text = "Well Isolation 分析";
-            Width = 1280;
-            Height = 860;
+            Width = 1320;
+            Height = 890;
             StartPosition = FormStartPosition.CenterParent;
 
-            // Top bar matching well_isolation.py: 選擇 Rule: [ComboBox] [套用並重繪] [複製圖片] [複製統計表]
             FlowLayoutPanel topBar = new FlowLayoutPanel
             {
                 Dock = DockStyle.Top,
@@ -56,14 +67,18 @@ namespace RptPlotterCs.UI
 
             Button btnRedraw = new Button
             {
-                Text = "套用並重繪",
-                Width = 95,
+                Text = "套用並查看圖表",
+                Width = 115,
                 Height = 27,
                 BackColor = System.Drawing.Color.FromArgb(224, 240, 255),
                 Margin = new Padding(6, 2, 4, 2)
             };
-            btnRedraw.Click += (_, _) => RefreshAll();
+            btnRedraw.Click += (_, _) => { _nb.SelectedTab = _tabChart; RefreshAll(); };
             topBar.Controls.Add(btnRedraw);
+
+            Button btnSaveImg = new Button { Text = "儲存圖片", Width = 85, Height = 27, Margin = new Padding(4, 2, 4, 2) };
+            btnSaveImg.Click += (_, _) => SaveSubplotGridPng();
+            topBar.Controls.Add(btnSaveImg);
 
             Button btnCopyImg = new Button { Text = "複製圖片", Width = 85, Height = 27, Margin = new Padding(4, 2, 4, 2) };
             btnCopyImg.Click += (_, _) => CopySubplotGridToClipboard();
@@ -73,9 +88,8 @@ namespace RptPlotterCs.UI
             btnCopyTable.Click += (_, _) => CopyStatsTable();
             topBar.Controls.Add(btnCopyTable);
 
-            // 4 Tabs matching well_isolation.py: 圖表 | Group 選擇 | 繪圖設定 | SPEC 設定
-            TabControl nb = new TabControl { Dock = DockStyle.Fill };
-            TabPage tabChart = new TabPage("圖表");
+            _nb = new TabControl { Dock = DockStyle.Fill };
+            _tabChart = new TabPage("圖表");
             TabPage tabGroups = new TabPage("Group 選擇");
             TabPage tabSettings = new TabPage("繪圖設定");
             TabPage tabSpec = new TabPage("SPEC 設定");
@@ -106,71 +120,126 @@ namespace RptPlotterCs.UI
                 BackColor = System.Drawing.Color.White,
                 Padding = new Padding(4)
             };
-            tabChart.Controls.Add(_subplotGrid);
-            tabChart.Controls.Add(tableFrame);
+            _tabChart.Controls.Add(_subplotGrid);
+            _tabChart.Controls.Add(tableFrame);
 
-            // Tab 2: Group 選擇
+            // Tab 2: Group 選擇 (with 全選 / 全不選 + colored labels matching well_isolation.py)
+            Panel grpContainer = new Panel { Dock = DockStyle.Fill, Padding = new Padding(10) };
+            FlowLayoutPanel grpBtnBar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 34 };
+            Button btnSelAll = new Button { Text = "全選", Width = 72, Height = 26 };
+            btnSelAll.Click += (_, _) => SetAllGroups(true);
+            Button btnSelNone = new Button { Text = "全不選", Width = 72, Height = 26 };
+            btnSelNone.Click += (_, _) => SetAllGroups(false);
+            grpBtnBar.Controls.AddRange(new Control[] { btnSelAll, btnSelNone });
+
             FlowLayoutPanel grpFlow = new FlowLayoutPanel
             {
                 Dock = DockStyle.Fill,
-                FlowDirection = FlowDirection.TopDown,
                 WrapContents = true,
-                Padding = new Padding(12),
+                Padding = new Padding(6),
                 AutoScroll = true
             };
             _df.GetOrBuildGroupBucketIndex(out string[] groups);
-            foreach (string g in groups)
+            for (int gi = 0; gi < groups.Length; gi++)
             {
+                string g = groups[gi];
                 CheckBox cb = new CheckBox
                 {
                     Text = g,
                     Checked = true,
                     AutoSize = true,
-                    Margin = new Padding(4)
+                    ForeColor = PaletteEditorDialog.ParseHexToDrawingColor(_state.GetGroupColorHex(g, gi)),
+                    Font = new System.Drawing.Font("Microsoft JhengHei UI", 9f, System.Drawing.FontStyle.Bold),
+                    Margin = new Padding(6)
                 };
                 cb.CheckedChanged += (_, _) => { if (!_isInitializing) RefreshAll(); };
                 _groupChecks[g] = cb;
                 grpFlow.Controls.Add(cb);
             }
-            tabGroups.Controls.Add(grpFlow);
+            grpContainer.Controls.Add(grpFlow);
+            grpContainer.Controls.Add(grpBtnBar);
+            tabGroups.Controls.Add(grpContainer);
 
-            // Tab 3: 繪圖設定
-            TableLayoutPanel setGrid = new TableLayoutPanel
+            // Tab 3: 繪圖設定 (matching well_isolation.py: Boxplot, split_by_hue, connect_median, stats text, X label rot/wrap)
+            FlowLayoutPanel setOuter = new FlowLayoutPanel
             {
                 Dock = DockStyle.Fill,
-                ColumnCount = 3,
-                RowCount = 8,
-                Padding = new Padding(12),
-                AutoSize = true
+                FlowDirection = FlowDirection.TopDown,
+                WrapContents = false,
+                AutoScroll = true,
+                Padding = new Padding(12)
             };
-            setGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 140f));
-            setGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 160f));
-            setGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 200f));
 
-            setGrid.Controls.Add(new System.Windows.Forms.Label { Text = "統計方式:", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 0);
-            _cmbStatMode = new ComboBox { Width = 110, DropDownStyle = ComboBoxStyle.DropDownList };
+            FlowLayoutPanel rowMode = new FlowLayoutPanel { AutoSize = true, WrapContents = true };
+            rowMode.Controls.Add(new System.Windows.Forms.Label { Text = "統計方式:", AutoSize = true, Margin = new Padding(2, 6, 4, 2) });
+            _cmbStatMode = new ComboBox { Width = 100, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(2, 2, 10, 2) };
             _cmbStatMode.Items.AddRange(new object[] { "median", "mean" });
             _cmbStatMode.SelectedIndex = 0;
             _cmbStatMode.SelectedIndexChanged += (_, _) => { if (!_isInitializing) RefreshAll(); };
-            setGrid.Controls.Add(_cmbStatMode, 1, 0);
+            rowMode.Controls.Add(_cmbStatMode);
 
-            _chkAbs = new CheckBox { Text = "取絕對值 (|Y|)", Checked = true, AutoSize = true };
+            _chkAbs = new CheckBox { Text = "取絕對值 (|Y|)", Checked = true, AutoSize = true, Margin = new Padding(4, 5, 10, 2) };
+            _chkShowBoxes = new CheckBox { Text = "繪製 Boxplot", Checked = true, AutoSize = true, Margin = new Padding(4, 5, 10, 2) };
+            _chkSplitByHue = new CheckBox { Text = "依 Group 分區顯示", Checked = true, AutoSize = true, Margin = new Padding(4, 5, 10, 2) };
+            _chkConnectMedian = new CheckBox { Text = "Median 連線", Checked = true, AutoSize = true, Margin = new Padding(4, 5, 10, 2) };
             _chkAbs.CheckedChanged += (_, _) => { if (!_isInitializing) RefreshAll(); };
-            setGrid.Controls.Add(_chkAbs, 2, 0);
+            _chkShowBoxes.CheckedChanged += (_, _) => { if (!_isInitializing) RefreshAll(); };
+            _chkSplitByHue.CheckedChanged += (_, _) => { if (!_isInitializing) RefreshAll(); };
+            _chkConnectMedian.CheckedChanged += (_, _) => { if (!_isInitializing) RefreshAll(); };
+            rowMode.Controls.AddRange(new Control[] { _chkAbs, _chkShowBoxes, _chkSplitByHue, _chkConnectMedian });
+            setOuter.Controls.Add(rowMode);
 
+            FlowLayoutPanel rowXOpt = new FlowLayoutPanel { AutoSize = true, WrapContents = true, Margin = new Padding(0, 6, 0, 2) };
+            rowXOpt.Controls.Add(new System.Windows.Forms.Label { Text = "X 軸 Label 旋轉角度:", AutoSize = true, Margin = new Padding(2, 6, 4, 2) });
+            _numXRot = new NumericUpDown { Minimum = 0, Maximum = 90, Increment = 5, Value = 45, Width = 55, Margin = new Padding(2, 3, 10, 2) };
+            _numXRot.ValueChanged += (_, _) => { if (!_isInitializing) RefreshAll(); };
+            _chkWrapXLabel = new CheckBox { Text = "X Label 換行顯示", Checked = false, AutoSize = true, Margin = new Padding(4, 5, 10, 2) };
+            _chkWrapXLabel.CheckedChanged += (_, _) => { if (!_isInitializing) RefreshAll(); };
+            rowXOpt.Controls.AddRange(new Control[] { _numXRot, _chkWrapXLabel });
+            setOuter.Controls.Add(rowXOpt);
+
+            FlowLayoutPanel rowStats = new FlowLayoutPanel { AutoSize = true, WrapContents = true, Margin = new Padding(0, 6, 0, 2) };
+            rowStats.Controls.Add(new System.Windows.Forms.Label { Text = "圖上統計資訊:", AutoSize = true, Margin = new Padding(2, 6, 6, 2) });
+            _chkStatN = new CheckBox { Text = "N", Checked = true, AutoSize = true, Margin = new Padding(4, 5, 6, 2) };
+            _chkStatMed = new CheckBox { Text = "Med", Checked = true, AutoSize = true, Margin = new Padding(4, 5, 6, 2) };
+            _chkStatStd = new CheckBox { Text = "Std", Checked = false, AutoSize = true, Margin = new Padding(4, 5, 12, 2) };
+            _chkStatN.CheckedChanged += (_, _) => { if (!_isInitializing) RefreshAll(); };
+            _chkStatMed.CheckedChanged += (_, _) => { if (!_isInitializing) RefreshAll(); };
+            _chkStatStd.CheckedChanged += (_, _) => { if (!_isInitializing) RefreshAll(); };
+            rowStats.Controls.AddRange(new Control[] { _chkStatN, _chkStatMed, _chkStatStd });
+
+            rowStats.Controls.Add(new System.Windows.Forms.Label { Text = "Y 位置(%):", AutoSize = true, Margin = new Padding(4, 6, 2, 2) });
+            _numStatYPct = new NumericUpDown { Minimum = 0, Maximum = 100, Value = 3, Width = 52, Margin = new Padding(2, 3, 10, 2) };
+            _numStatYPct.ValueChanged += (_, _) => { if (!_isInitializing) RefreshAll(); };
+            rowStats.Controls.Add(_numStatYPct);
+
+            rowStats.Controls.Add(new System.Windows.Forms.Label { Text = "字體(pt):", AutoSize = true, Margin = new Padding(4, 6, 2, 2) });
+            _numStatFont = new NumericUpDown { Minimum = 6, Maximum = 20, Value = 8, Width = 50, Margin = new Padding(2, 3, 6, 2) };
+            _numStatFont.ValueChanged += (_, _) => { if (!_isInitializing) RefreshAll(); };
+            rowStats.Controls.Add(_numStatFont);
+            setOuter.Controls.Add(rowStats);
+
+            TableLayoutPanel measGrid = new TableLayoutPanel
+            {
+                ColumnCount = 2,
+                RowCount = DeviceAndWellEngine.WellMeasures.Length,
+                AutoSize = true,
+                Margin = new Padding(0, 8, 0, 4)
+            };
             for (int i = 0; i < DeviceAndWellEngine.WellMeasures.Length; i++)
             {
                 string m = DeviceAndWellEngine.WellMeasures[i];
-                CheckBox cbShow = new CheckBox { Text = $"顯示 {m}", Checked = true, AutoSize = true };
-                CheckBox cbLog = new CheckBox { Text = $"{m} Log 軸", Checked = (m != "BVD"), AutoSize = true };
+                CheckBox cbShow = new CheckBox { Text = $"顯示 {m}", Checked = true, AutoSize = true, Margin = new Padding(4, 3, 16, 3) };
+                CheckBox cbLog = new CheckBox { Text = $"{m} Log 軸", Checked = (m != "BVD"), AutoSize = true, Margin = new Padding(4, 3, 8, 3) };
                 cbShow.CheckedChanged += (_, _) => { if (!_isInitializing) RefreshAll(); };
                 cbLog.CheckedChanged += (_, _) => { if (!_isInitializing) RefreshAll(); };
                 _measureChecks[m] = cbShow;
                 _logChecks[m] = cbLog;
-                setGrid.Controls.Add(cbShow, 0, i + 1);
-                setGrid.Controls.Add(cbLog, 1, i + 1);
+                measGrid.Controls.Add(cbShow, 0, i);
+                measGrid.Controls.Add(cbLog, 1, i);
             }
-            tabSettings.Controls.Add(setGrid);
+            setOuter.Controls.Add(measGrid);
+            tabSettings.Controls.Add(setOuter);
 
             // Tab 4: SPEC 設定
             TableLayoutPanel specGrid = new TableLayoutPanel
@@ -192,10 +261,18 @@ namespace RptPlotterCs.UI
             }
             tabSpec.Controls.Add(specGrid);
 
-            nb.TabPages.AddRange(new[] { tabChart, tabGroups, tabSettings, tabSpec });
-            Controls.Add(nb);
+            _nb.TabPages.AddRange(new[] { _tabChart, tabGroups, tabSettings, tabSpec });
+            Controls.Add(_nb);
             Controls.Add(topBar);
 
+            _isInitializing = false;
+            RefreshAll();
+        }
+
+        private void SetAllGroups(bool selected)
+        {
+            _isInitializing = true;
+            foreach (var cb in _groupChecks.Values) cb.Checked = selected;
             _isInitializing = false;
             RefreshAll();
         }
@@ -244,6 +321,16 @@ namespace RptPlotterCs.UI
 
             bool useMean = _cmbStatMode.SelectedItem?.ToString() == "mean";
             bool useAbs = _chkAbs.Checked;
+            bool showBoxes = _chkShowBoxes.Checked;
+            bool splitByHue = _chkSplitByHue.Checked;
+            bool connectMedian = _chkConnectMedian.Checked;
+            bool showN = _chkStatN.Checked;
+            bool showMed = _chkStatMed.Checked;
+            bool showStd = _chkStatStd.Checked;
+            double statYFrac = (double)_numStatYPct.Value / 100.0;
+            float statFont = (float)_numStatFont.Value;
+            float xRot = (float)_numXRot.Value;
+            bool wrapX = _chkWrapXLabel.Checked;
 
             for (int idx = 0; idx < activeMeasures.Count; idx++)
             {
@@ -254,16 +341,38 @@ namespace RptPlotterCs.UI
                 FormsPlot fp = new FormsPlot { Dock = DockStyle.Fill };
                 var plt = fp.Plot;
 
-                foreach (int g in activeGroupIdx)
+                var xTicks = new List<ScottPlot.Tick>();
+                var statAnnotations = new List<(double xPos, BoxStatsSummary st)>();
+                double yMinPlot = double.PositiveInfinity;
+                double yMaxPlot = double.NegativeInfinity;
+
+                int nG = activeGroupIdx.Count;
+                int nX = items.Count;
+
+                for (int gi = 0; gi < nG; gi++)
                 {
+                    int g = activeGroupIdx[gi];
                     string gName = groupNames[g];
                     int[] rows = groupBuckets[g];
-                    List<double> xs = new List<double>();
-                    List<double> ys = new List<double>();
+                    string hex = _state.GetGroupColorHex(gName, g);
+                    ScottPlot.Color spColor = ScottPlot.Color.FromHex(hex);
 
-                    for (int xIdx = 0; xIdx < items.Count; xIdx++)
+                    List<double> medXs = new List<double>();
+                    List<double> medYs = new List<double>();
+
+                    for (int xIdx = 0; xIdx < nX; xIdx++)
                     {
                         WellIsoItem it = items[xIdx];
+                        double xPos = splitByHue
+                            ? (gi * (nX + 1) + xIdx)
+                            : (xIdx + (gi - (nG - 1) / 2.0) * (0.75 / Math.Max(1, nG)));
+
+                        if (splitByHue)
+                        {
+                            string xLbl = wrapX ? it.XLabel.Replace("/", "\n") : it.XLabel;
+                            xTicks.Add(new ScottPlot.Tick(xPos, $"{gName}\n{xLbl}"));
+                        }
+
                         if (!_df.HasDoubleColumn(it.Column)) continue;
                         double[] col = _df.GetDoubleColumn(it.Column);
 
@@ -282,8 +391,33 @@ namespace RptPlotterCs.UI
                         BoxStatsSummary st = QuickStats.ComputeBoxStats(valid.AsSpan(0, vc));
                         double statV = useMean ? st.Mean : st.Median;
                         double plotY = isLog ? Math.Log10(Math.Max(1e-18, statV)) : statV;
-                        xs.Add(xIdx);
-                        ys.Add(plotY);
+                        medXs.Add(xPos);
+                        medYs.Add(plotY);
+
+                        double pMin = isLog ? Math.Log10(Math.Max(1e-18, st.WhiskerLow)) : st.WhiskerLow;
+                        double pMax = isLog ? Math.Log10(Math.Max(1e-18, st.WhiskerHigh)) : st.WhiskerHigh;
+                        yMinPlot = Math.Min(yMinPlot, pMin);
+                        yMaxPlot = Math.Max(yMaxPlot, pMax);
+
+                        if (showBoxes)
+                        {
+                            var box = new ScottPlot.Box
+                            {
+                                Position = xPos,
+                                BoxMin = isLog ? Math.Log10(Math.Max(1e-18, st.Q1)) : st.Q1,
+                                BoxMiddle = isLog ? Math.Log10(Math.Max(1e-18, st.Median)) : st.Median,
+                                BoxMax = isLog ? Math.Log10(Math.Max(1e-18, st.Q3)) : st.Q3,
+                                WhiskerMin = pMin,
+                                WhiskerMax = pMax,
+                                Width = splitByHue ? 0.55 : Math.Min(0.5, 0.65 / Math.Max(1, nG))
+                            };
+                            box.FillColor = spColor.WithAlpha(155);
+                            box.LineColor = ScottPlot.Colors.Black;
+                            box.LineWidth = 1.0f;
+                            plt.Add.Box(box);
+                        }
+
+                        statAnnotations.Add((xPos, st));
 
                         _statGrid.Rows.Add(
                             rule,
@@ -298,13 +432,54 @@ namespace RptPlotterCs.UI
                             FormatStatValue(st.Max));
                     }
 
-                    if (xs.Count == 0) continue;
-                    string hex = _state.GetGroupColorHex(gName, g);
-                    var sp = plt.Add.Scatter(xs.ToArray(), ys.ToArray());
-                    sp.Color = ScottPlot.Color.FromHex(hex);
-                    sp.MarkerSize = 6;
-                    sp.LineWidth = 1.6f;
-                    sp.LegendText = gName;
+                    if (medXs.Count > 0)
+                    {
+                        var sp = plt.Add.Scatter(medXs.ToArray(), medYs.ToArray());
+                        sp.Color = spColor;
+                        sp.MarkerSize = showBoxes ? 4.5f : 6.0f;
+                        sp.LineWidth = connectMedian ? 1.6f : 0f;
+                        sp.LegendText = gName;
+                    }
+
+                    // Group separator line when split_by_hue is enabled
+                    if (splitByHue && gi < nG - 1)
+                    {
+                        double sepX = gi * (nX + 1) + nX;
+                        var vSep = plt.Add.VerticalLine(sepX);
+                        vSep.Color = ScottPlot.Colors.Gray.WithAlpha(150);
+                        vSep.LineWidth = 1.0f;
+                        vSep.LinePattern = ScottPlot.LinePattern.Dashed;
+                    }
+                }
+
+                if (!splitByHue)
+                {
+                    for (int i = 0; i < nX; i++)
+                    {
+                        string xLbl = wrapX ? items[i].XLabel.Replace("/", "\n") : items[i].XLabel;
+                        xTicks.Add(new ScottPlot.Tick(i, xLbl));
+                    }
+                }
+
+                // On-chart stat annotations (N / Med / Std)
+                if ((showN || showMed || showStd) && !double.IsInfinity(yMinPlot) && !double.IsInfinity(yMaxPlot))
+                {
+                    double span = Math.Max(1e-6, yMaxPlot - yMinPlot);
+                    double txtY = yMinPlot + statYFrac * span;
+                    foreach (var (xp, st) in statAnnotations)
+                    {
+                        var lines = new List<string>();
+                        if (showN) lines.Add($"N={st.Count}");
+                        if (showMed) lines.Add($"M={FormatStatValue(st.Median)}");
+                        if (showStd) lines.Add($"S={FormatStatValue(st.Std)}");
+                        if (lines.Count > 0)
+                        {
+                            var t = plt.Add.Text(string.Join("\n", lines), xp, txtY);
+                            t.LabelFontSize = statFont;
+                            t.LabelFontColor = ScottPlot.Colors.Black;
+                            t.LabelBackgroundColor = ScottPlot.Colors.White.WithAlpha(180);
+                        }
+                    }
                 }
 
                 // SPEC lines if entered
@@ -328,12 +503,13 @@ namespace RptPlotterCs.UI
                     }
                 }
 
-                ScottPlot.Tick[] ticks = new ScottPlot.Tick[items.Count];
-                for (int i = 0; i < items.Count; i++)
-                    ticks[i] = new ScottPlot.Tick(i, items[i].XLabel);
-                plt.Axes.Bottom.TickGenerator = new ScottPlot.TickGenerators.NumericManual(ticks);
+                if (isLog) ScottPlotHelpers.ApplyLog10TickFormatter(plt.Axes.Left);
+                else ScottPlotHelpers.ApplyLinearTickFormatter(plt.Axes.Left);
+
+                plt.Axes.Bottom.TickGenerator = new ScottPlot.TickGenerators.NumericManual(xTicks.ToArray());
+                plt.Axes.Bottom.TickLabelStyle.Rotation = xRot;
                 plt.Title($"{rule} - {measure}");
-                plt.YLabel(isLog ? $"Log10({measure})" : measure);
+                plt.YLabel(measure);
                 plt.ShowLegend();
                 plt.Axes.AutoScale();
                 fp.Refresh();
@@ -342,6 +518,21 @@ namespace RptPlotterCs.UI
             }
 
             _subplotGrid.ResumeLayout();
+        }
+
+        private void SaveSubplotGridPng()
+        {
+            using SaveFileDialog sfd = new SaveFileDialog
+            {
+                Title = "儲存 Well Isolation 圖片",
+                Filter = "PNG Image (*.png)|*.png",
+                FileName = $"WellIsolation_{_cmbRule.SelectedItem ?? "Rule"}.png"
+            };
+            if (sfd.ShowDialog(this) != DialogResult.OK) return;
+            using System.Drawing.Bitmap bmp = new System.Drawing.Bitmap(Math.Max(1, _subplotGrid.Width), Math.Max(1, _subplotGrid.Height));
+            _subplotGrid.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, bmp.Width, bmp.Height));
+            bmp.Save(sfd.FileName, System.Drawing.Imaging.ImageFormat.Png);
+            MessageBox.Show(this, $"圖片已儲存至：\n{sfd.FileName}", "完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         private static string FormatStatValue(double val)

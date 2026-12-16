@@ -199,6 +199,11 @@ namespace RptPlotterCs.UI
             _cmbFitModel = AddLabeledCombo(styleFlow, "Fitting 模型:", new[] { "通過原點", "含截距" }, "通過原點", 95);
             _chkFitBox = new CheckBox { Text = "顯示係數文字框", Checked = true, AutoSize = true, Margin = new Padding(6, 5, 6, 2) };
             _chkConnect = new CheckBox { Text = "同 Group 連線", Checked = false, AutoSize = true, Margin = new Padding(6, 5, 6, 2) };
+            _chkXLog.CheckedChanged += (_, _) => { if (!_isInitializing) Redraw(); };
+            _chkYLog.CheckedChanged += (_, _) => { if (!_isInitializing) Redraw(); };
+            _chkFitEnabled.CheckedChanged += (_, _) => { if (!_isInitializing) Redraw(); };
+            _chkFitBox.CheckedChanged += (_, _) => { if (!_isInitializing) Redraw(); };
+            _chkConnect.CheckedChanged += (_, _) => { if (!_isInitializing) Redraw(); };
             _txtRows = AddLabeledText(styleFlow, "Subplot Rows:", "2", 45);
             _txtCols = AddLabeledText(styleFlow, "Subplot Cols:", "2", 45);
             styleFlow.Controls.AddRange(new Control[] { _chkXLog, _chkYLog, _chkFitEnabled, _chkFitBox, _chkConnect });
@@ -324,7 +329,9 @@ namespace RptPlotterCs.UI
 
                 var sub = _lastResults.Where(p => p.Mos == mos && p.Item == item).ToList();
                 List<string> coeffLines = new List<string>();
-                double yTop = 0.0;
+                bool xLog = _chkXLog.Checked;
+                bool yLog = _chkYLog.Checked;
+                double yTop = double.NegativeInfinity;
                 double xLeft = double.PositiveInfinity;
 
                 for (int g = 0; g < allGroups.Length; g++)
@@ -335,8 +342,21 @@ namespace RptPlotterCs.UI
                     var gPts = sub.Where(p => p.Group == gName).OrderBy(p => p.X).ToList();
                     if (gPts.Count == 0) continue;
 
-                    double[] xs = gPts.Select(p => p.X).ToArray();
-                    double[] ys = gPts.Select(p => p.Sigma).ToArray();
+                    var plotXs = new List<double>();
+                    var plotYs = new List<double>();
+                    foreach (var pt in gPts)
+                    {
+                        if (xLog && pt.X <= 0) continue;
+                        if (yLog && pt.Sigma <= 0) continue;
+                        double px = xLog ? Math.Log10(pt.X) : pt.X;
+                        double py = yLog ? Math.Log10(pt.Sigma) : pt.Sigma;
+                        plotXs.Add(px);
+                        plotYs.Add(py);
+                    }
+                    if (plotXs.Count == 0) continue;
+
+                    double[] xs = plotXs.ToArray();
+                    double[] ys = plotYs.ToArray();
                     xLeft = Math.Min(xLeft, xs.Min());
                     yTop = Math.Max(yTop, ys.Max());
 
@@ -354,28 +374,49 @@ namespace RptPlotterCs.UI
                         MmFitRecord fit = MismatchEngine.FitMmCoefficient(gName, mos, item, gPts, throughOrigin);
                         if (!double.IsNaN(fit.Coefficient))
                         {
-                            double x0 = xs.Min();
-                            double x1 = xs.Max();
-                            var line = plt.Add.Line(x0, fit.Coefficient * x0 + fit.Intercept, x1, fit.Coefficient * x1 + fit.Intercept);
-                            line.Color = spColor;
-                            line.LineWidth = 1.6f;
-                            line.LinePattern = ScottPlot.LinePattern.Dashed;
+                            double rawX0 = gPts.Min(p => p.X);
+                            double rawX1 = gPts.Max(p => p.X);
+                            const int samples = 30;
+                            var lx = new List<double>();
+                            var ly = new List<double>();
+                            for (int si = 0; si <= samples; si++)
+                            {
+                                double rx = rawX0 + (rawX1 - rawX0) * si / samples;
+                                double ry = fit.Coefficient * rx + fit.Intercept;
+                                if (xLog && rx <= 0) continue;
+                                if (yLog && ry <= 0) continue;
+                                lx.Add(xLog ? Math.Log10(rx) : rx);
+                                ly.Add(yLog ? Math.Log10(ry) : ry);
+                            }
+                            if (lx.Count >= 2)
+                            {
+                                var line = plt.Add.ScatterLine(lx.ToArray(), ly.ToArray());
+                                line.Color = spColor;
+                                line.LineWidth = 1.6f;
+                                line.LinePattern = ScottPlot.LinePattern.Dashed;
+                            }
 
                             string lineStr = $"{gName}: {fit.CoefficientName}={fit.Coefficient:G3} {fit.CoefficientUnit}";
                             if (!throughOrigin) lineStr += $", b={fit.Intercept:G3}";
+                            if (!double.IsNaN(fit.R2)) lineStr += $", R²={fit.R2:F3}";
                             coeffLines.Add(lineStr);
                         }
                     }
                 }
 
-                if (_chkFitBox.Checked && coeffLines.Count > 0 && !double.IsInfinity(xLeft))
+                if (_chkFitBox.Checked && coeffLines.Count > 0 && !double.IsInfinity(xLeft) && !double.IsInfinity(yTop))
                 {
-                    var txt = plt.Add.Text(string.Join("\n", coeffLines), xLeft, yTop * 0.96);
+                    var txt = plt.Add.Text(string.Join("\n", coeffLines), xLeft, yTop);
                     txt.LabelFontSize = 9;
                     txt.LabelFontColor = ScottPlot.Colors.Black;
                     txt.LabelBackgroundColor = ScottPlot.Colors.White.WithAlpha(220);
                     txt.LabelBorderColor = ScottPlot.Colors.Gray;
                 }
+
+                if (xLog) ScottPlotHelpers.ApplyLog10TickFormatter(plt.Axes.Bottom);
+                else ScottPlotHelpers.ApplyLinearTickFormatter(plt.Axes.Bottom);
+                if (yLog) ScottPlotHelpers.ApplyLog10TickFormatter(plt.Axes.Left);
+                else ScottPlotHelpers.ApplyLinearTickFormatter(plt.Axes.Left);
 
                 string unit = MismatchEngine.VoltageItems.Contains(item) ? "mV" : "%";
                 plt.Title($"{_txtTitlePrefix.Text} of {item}, {mos}");
@@ -931,17 +972,34 @@ namespace RptPlotterCs.UI
                     sp.LegendText = gName;
                 }
 
-                if (_chkExactXTicks.Checked && !_chkXLog.Checked && xValues.Length > 0)
+                if (_chkXLog.Checked)
+                {
+                    ScottPlotHelpers.ApplyLog10TickFormatter(plt.Axes.Bottom);
+                }
+                else if (_chkExactXTicks.Checked && xValues.Length > 0)
                 {
                     ScottPlot.Tick[] ticks = xValues.Select(v => new ScottPlot.Tick(v, v.ToString("G", CultureInfo.InvariantCulture))).ToArray();
                     plt.Axes.Bottom.TickGenerator = new ScottPlot.TickGenerators.NumericManual(ticks);
                 }
 
+                if (useLog) ScottPlotHelpers.ApplyLog10TickFormatter(plt.Axes.Left);
+                else ScottPlotHelpers.ApplyLinearTickFormatter(plt.Axes.Left);
+
+                float titleFs = float.TryParse(_txtTitleSize.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out float tfs) ? Math.Max(6f, tfs) : 14f;
+                float labelFs = float.TryParse(_txtLabelSize.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out float lfs) ? Math.Max(6f, lfs) : 12f;
+                string sup = _txtSuptitle.Text.Trim();
+                string titleStr = string.IsNullOrEmpty(sup)
+                    ? $"{item} ({string.Join(", ", fixedTexts)})"
+                    : $"{sup} - {item} ({string.Join(", ", fixedTexts)})";
+
                 string yLabel = string.IsNullOrWhiteSpace(yCfg.label.Text) ? item : yCfg.label.Text.Trim();
-                if (useLog) yLabel = $"Log10({yLabel})";
-                plt.Title($"{item} ({string.Join(", ", fixedTexts)})");
-                plt.XLabel(_chkXLog.Checked ? $"Log10({xdim})" : xdim);
+                plt.Title(titleStr);
+                plt.XLabel(xdim);
                 plt.YLabel(yLabel);
+                plt.Axes.Title.Label.FontSize = titleFs;
+                plt.Axes.Bottom.Label.FontSize = labelFs;
+                plt.Axes.Left.Label.FontSize = labelFs;
+                plt.Grid.IsVisible = _chkGrid.Checked;
                 if (_chkLegend.Checked) plt.ShowLegend();
                 plt.Axes.AutoScale();
 
@@ -949,7 +1007,10 @@ namespace RptPlotterCs.UI
                     double.TryParse(yCfg.max.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double yMaxVal) &&
                     yMaxVal > yMinVal)
                 {
-                    plt.Axes.SetLimitsY(yMinVal, yMaxVal);
+                    if (!useLog || (yMinVal > 0 && yMaxVal > 0))
+                    {
+                        plt.Axes.SetLimitsY(useLog ? Math.Log10(yMinVal) : yMinVal, useLog ? Math.Log10(yMaxVal) : yMaxVal);
+                    }
                 }
 
                 fp.Refresh();

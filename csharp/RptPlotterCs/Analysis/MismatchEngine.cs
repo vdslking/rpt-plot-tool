@@ -47,6 +47,9 @@ namespace RptPlotterCs.Analysis
         public string CoefficientUnit = "mV*um";
         public double Intercept = 0.0;
         public double R2 = double.NaN;
+        public int FitPoints;
+        public int DistinctX;
+        public string FitModel = "through_origin";
         public string FitStatus = "OK";
     }
 
@@ -338,6 +341,10 @@ namespace RptPlotterCs.Analysis
                 }
             }
 
+            rec.FitPoints = xs.Count;
+            rec.DistinctX = distinctX.Count;
+            rec.FitModel = throughOrigin ? "through_origin" : "with_intercept";
+
             if (xs.Count < 2 || distinctX.Count < 2)
             {
                 rec.FitStatus = "至少需要兩個不同 X";
@@ -370,10 +377,23 @@ namespace RptPlotterCs.Analysis
                 }
                 rec.Coefficient = reg.Slope;
                 rec.Intercept = reg.Intercept;
-                rec.R2 = reg.RSquared;
             }
 
-            rec.FitStatus = rec.Coefficient >= 0 ? "OK" : "負斜率";
+            // Compute centered R^2 for both models (matching Python mm_core.py:164-167; can be negative for through_origin)
+            double yMean = 0.0;
+            for (int i = 0; i < ys.Count; i++) yMean += ys[i];
+            yMean /= ys.Count;
+            double resSs = 0.0, totSs = 0.0;
+            for (int i = 0; i < xs.Count; i++)
+            {
+                double pred = rec.Coefficient * xs[i] + rec.Intercept;
+                double err = ys[i] - pred;
+                double dev = ys[i] - yMean;
+                resSs += err * err;
+                totSs += dev * dev;
+            }
+            rec.R2 = totSs > 0.0 ? (1.0 - resSs / totSs) : double.NaN;
+            rec.FitStatus = rec.Coefficient >= 0 ? "OK" : "負斜率：不宜解讀為有效面積係數";
             return rec;
         }
 

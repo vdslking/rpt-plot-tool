@@ -13,35 +13,55 @@ namespace RptPlotterCs.UI
         private readonly ColumnarDataFrame _df;
         private readonly DataGridView _grid;
         private readonly TextBox _txtBatchGroup;
+        private readonly CheckBox _chkExcludeOthers;
         public bool GroupingChanged { get; private set; }
+        public List<string> GroupOrder { get; } = new List<string>();
 
         public WaferGroupingDialog(ColumnarDataFrame df)
         {
             _df = df;
             Text = "Wafer 分組設定 (Wafer Grouping & expanded_group.csv)";
-            Width = 760;
-            Height = 560;
+            Width = 860;
+            Height = 600;
             StartPosition = FormStartPosition.CenterParent;
 
-            Panel topPanel = new Panel { Dock = DockStyle.Top, Height = 46, Padding = new Padding(8) };
+            FlowLayoutPanel topPanel = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                WrapContents = true,
+                Padding = new Padding(8, 6, 8, 4)
+            };
             System.Windows.Forms.Label lblBatch = new System.Windows.Forms.Label
             {
                 Text = "選取列批次設定 Group:",
                 AutoSize = true,
-                Left = 10,
-                Top = 14
+                Margin = new Padding(2, 6, 4, 2)
             };
-            _txtBatchGroup = new TextBox { Left = 155, Top = 10, Width = 140, Text = "G1" };
-            Button btnApplySelected = new Button { Text = "套用至選取列", Left = 305, Top = 9, Width = 110, Height = 28 };
+            _txtBatchGroup = new TextBox { Width = 120, Text = "G1", Margin = new Padding(2, 3, 4, 2) };
+            Button btnApplySelected = new Button { Text = "套用至選取列", Width = 105, Height = 27, Margin = new Padding(2, 2, 6, 2) };
             btnApplySelected.Click += (_, _) => ApplyBatchGroupToSelected();
 
-            Button btnImportCsv = new Button { Text = "匯入分組 CSV", Left = 430, Top = 9, Width = 110, Height = 28 };
+            Button btnUngroupAll = new Button { Text = "每片 wafer 獨立成 Group", Width = 165, Height = 27, Margin = new Padding(2, 2, 6, 2) };
+            btnUngroupAll.Click += (_, _) => UngroupSelectedOrAll();
+
+            Button btnMoveUp = new Button { Text = "▲ 上移", Width = 68, Height = 27, Margin = new Padding(2, 2, 2, 2) };
+            btnMoveUp.Click += (_, _) => MoveSelectedRows(-1);
+
+            Button btnMoveDown = new Button { Text = "▼ 下移", Width = 68, Height = 27, Margin = new Padding(2, 2, 6, 2) };
+            btnMoveDown.Click += (_, _) => MoveSelectedRows(1);
+
+            Button btnImportCsv = new Button { Text = "匯入分組 CSV", Width = 105, Height = 27, Margin = new Padding(2, 2, 4, 2) };
             btnImportCsv.Click += (_, _) => ImportExpandedGroupCsv();
 
-            Button btnExportCsv = new Button { Text = "匯出 expanded_group.csv", Left = 550, Top = 9, Width = 180, Height = 28 };
+            Button btnExportCsv = new Button { Text = "匯出 expanded_group.csv", Width = 170, Height = 27, Margin = new Padding(2, 2, 4, 2) };
             btnExportCsv.Click += (_, _) => ExportExpandedGroupCsv();
 
-            topPanel.Controls.AddRange(new Control[] { lblBatch, _txtBatchGroup, btnApplySelected, btnImportCsv, btnExportCsv });
+            topPanel.Controls.AddRange(new Control[]
+            {
+                lblBatch, _txtBatchGroup, btnApplySelected, btnUngroupAll,
+                btnMoveUp, btnMoveDown, btnImportCsv, btnExportCsv
+            });
 
             _grid = new DataGridView
             {
@@ -55,14 +75,22 @@ namespace RptPlotterCs.UI
             _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Lot", HeaderText = "Lot", ReadOnly = true });
             _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Wafer", HeaderText = "Wafer", ReadOnly = true });
             _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "RowCount", HeaderText = "筆數 (Rows)", ReadOnly = true });
-            _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "GroupName", HeaderText = "GroupName (可編輯 / 設為刪除即移除)", ReadOnly = false });
+            _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "GroupName", HeaderText = "GroupName (可編輯 / 設為刪除或留空排除)", ReadOnly = false });
 
-            Panel bottomPanel = new Panel { Dock = DockStyle.Bottom, Height = 48, Padding = new Padding(8) };
-            Button btnOk = new Button { Text = "套用並關閉 (Apply)", Width = 150, Height = 30, Left = 430, Top = 9 };
+            Panel bottomPanel = new Panel { Dock = DockStyle.Bottom, Height = 52, Padding = new Padding(8) };
+            _chkExcludeOthers = new CheckBox
+            {
+                Text = "畫圖不畫 Others (排除未指定/空白 GroupName 的 Wafer)",
+                Checked = true,
+                AutoSize = true,
+                Left = 12,
+                Top = 16
+            };
+            Button btnOk = new Button { Text = "套用並關閉 (Apply)", Width = 155, Height = 30, Left = 560, Top = 10 };
             btnOk.Click += (_, _) => ApplyToDataFrameAndClose();
-            Button btnCancel = new Button { Text = "取消", Width = 100, Height = 30, Left = 595, Top = 9 };
+            Button btnCancel = new Button { Text = "取消", Width = 100, Height = 30, Left = 725, Top = 10 };
             btnCancel.Click += (_, _) => Close();
-            bottomPanel.Controls.AddRange(new Control[] { btnOk, btnCancel });
+            bottomPanel.Controls.AddRange(new Control[] { _chkExcludeOthers, btnOk, btnCancel });
 
             Controls.Add(_grid);
             Controls.Add(topPanel);
@@ -108,10 +136,56 @@ namespace RptPlotterCs.UI
         private void ApplyBatchGroupToSelected()
         {
             string targetGroup = _txtBatchGroup.Text.Trim();
-            if (string.IsNullOrEmpty(targetGroup)) return;
             foreach (DataGridViewRow row in _grid.SelectedRows)
             {
                 row.Cells["GroupName"].Value = targetGroup;
+            }
+        }
+
+        private void UngroupSelectedOrAll()
+        {
+            IEnumerable<DataGridViewRow> targets = _grid.SelectedRows.Count > 0
+                ? System.Linq.Enumerable.Cast<DataGridViewRow>(_grid.SelectedRows)
+                : System.Linq.Enumerable.Cast<DataGridViewRow>(_grid.Rows);
+
+            foreach (DataGridViewRow row in targets)
+            {
+                string w = Convert.ToString(row.Cells["Wafer"].Value) ?? "";
+                if (!string.IsNullOrEmpty(w))
+                    row.Cells["GroupName"].Value = w;
+            }
+        }
+
+        private void MoveSelectedRows(int delta)
+        {
+            if (_grid.SelectedRows.Count == 0) return;
+            var indices = new List<int>();
+            foreach (DataGridViewRow r in _grid.SelectedRows) indices.Add(r.Index);
+            indices.Sort();
+            if (delta > 0) indices.Reverse();
+
+            var newSelection = new List<int>();
+            foreach (int idx in indices)
+            {
+                int targetIdx = idx + delta;
+                if (targetIdx < 0 || targetIdx >= _grid.Rows.Count)
+                {
+                    newSelection.Add(idx);
+                    continue;
+                }
+                object?[] vals = new object?[_grid.Columns.Count];
+                for (int c = 0; c < _grid.Columns.Count; c++)
+                    vals[c] = _grid.Rows[idx].Cells[c].Value;
+                _grid.Rows.RemoveAt(idx);
+                _grid.Rows.Insert(targetIdx, vals);
+                newSelection.Add(targetIdx);
+            }
+
+            _grid.ClearSelection();
+            foreach (int idx in newSelection)
+            {
+                if (idx >= 0 && idx < _grid.Rows.Count)
+                    _grid.Rows[idx].Selected = true;
             }
         }
 
@@ -180,12 +254,19 @@ namespace RptPlotterCs.UI
         private void ApplyToDataFrameAndClose()
         {
             var map = new Dictionary<(string l, string w), string>();
+            GroupOrder.Clear();
             foreach (DataGridViewRow row in _grid.Rows)
             {
                 string l = Convert.ToString(row.Cells["Lot"].Value) ?? "";
                 string w = Convert.ToString(row.Cells["Wafer"].Value) ?? "";
                 string g = (Convert.ToString(row.Cells["GroupName"].Value) ?? "").Trim();
+                if (string.IsNullOrEmpty(g))
+                {
+                    g = _chkExcludeOthers.Checked ? "刪除" : "Others";
+                }
                 map[(l, w)] = g;
+                if (g != "刪除" && !string.Equals(g, "DELETE", StringComparison.OrdinalIgnoreCase) && !GroupOrder.Contains(g))
+                    GroupOrder.Add(g);
             }
 
             string[] lots = _df.GetStringColumn("Lot");
@@ -194,7 +275,7 @@ namespace RptPlotterCs.UI
 
             for (int i = 0; i < _df.RowCount; i++)
             {
-                if (map.TryGetValue((lots[i] ?? "", wafers[i] ?? ""), out string? gName) && !string.IsNullOrEmpty(gName))
+                if (map.TryGetValue((lots[i] ?? "", wafers[i] ?? ""), out string? gName))
                 {
                     groups[i] = gName;
                 }

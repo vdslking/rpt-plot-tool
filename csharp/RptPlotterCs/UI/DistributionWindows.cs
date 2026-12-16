@@ -219,8 +219,13 @@ namespace RptPlotterCs.UI
 
             float fsize = float.TryParse(_txtFontSize.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out float fs) ? Math.Max(6f, fs) : 9f;
             double statYFrac = double.TryParse(_txtStatY.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double sy) ? Math.Clamp(sy, 0.0, 0.95) : 0.05;
+            bool useLog = useY ? _state.LogY : _state.LogX;
 
-            double[] vals = ExpressionEngine.EvaluateExpression(_df, expr, factor, _state.UseWaferMedian);
+            // Use pre-filtered main plot column (x_plot / y_plot) if available so IQR, temp deletions, and multi-XY match Python PlotState.df_merged
+            string plotColKey = useY ? "y_plot" : "x_plot";
+            double[] vals = _df.HasDoubleColumn(plotColKey)
+                ? _df.GetDoubleColumn(plotColKey)
+                : ExpressionEngine.EvaluateExpression(_df, expr, factor, _state.UseWaferMedian);
             int[][] groupBuckets = _df.GetOrBuildGroupBucketIndex(out string[] groupNames);
 
             List<ScottPlot.Tick> xTicks = new List<ScottPlot.Tick>();
@@ -241,26 +246,30 @@ namespace RptPlotterCs.UI
                 for (int i = 0; i < rows.Length; i++)
                 {
                     double v = vals[rows[i]];
-                    if (!double.IsNaN(v) && !double.IsInfinity(v))
-                        gVals[vc++] = v;
+                    if (double.IsNaN(v) || double.IsInfinity(v)) continue;
+                    if (useLog && v <= 0.0) continue;
+                    gVals[vc++] = v;
                 }
                 if (vc == 0) continue;
 
                 BoxStatsSummary st = QuickStats.ComputeBoxStats(gVals.AsSpan(0, vc));
-                globalMin = Math.Min(globalMin, st.Min);
-                globalMax = Math.Max(globalMax, st.Max);
+                double plotMin = useLog ? Math.Log10(st.Min) : st.Min;
+                double plotMax = useLog ? Math.Log10(st.Max) : st.Max;
+                globalMin = Math.Min(globalMin, plotMin);
+                globalMax = Math.Max(globalMax, plotMax);
 
                 string hex = _state.GetGroupColorHex(gName, g);
                 ScottPlot.Color spColor = ScottPlot.Color.FromHex(hex);
 
+                double midVal = useLog ? Math.Log10(st.Median) : st.Median;
                 var box = new ScottPlot.Box
                 {
                     Position = pos,
-                    BoxMin = st.Q1,
-                    BoxMiddle = st.Median,
-                    BoxMax = st.Q3,
-                    WhiskerMin = st.WhiskerLow,
-                    WhiskerMax = st.WhiskerHigh
+                    BoxMin = useLog ? Math.Log10(st.Q1) : st.Q1,
+                    BoxMiddle = midVal,
+                    BoxMax = useLog ? Math.Log10(st.Q3) : st.Q3,
+                    WhiskerMin = useLog ? Math.Log10(st.WhiskerLow) : st.WhiskerLow,
+                    WhiskerMax = useLog ? Math.Log10(st.WhiskerHigh) : st.WhiskerHigh
                 };
                 box.FillColor = spColor.WithAlpha(160);
                 box.LineColor = ScottPlot.Colors.Black;
@@ -268,13 +277,15 @@ namespace RptPlotterCs.UI
                 plt.Add.Box(box);
 
                 // Mean marker (green triangle like matplotlib showmeans=True)
-                var meanPt = plt.Add.ScatterPoints(new double[] { pos }, new double[] { st.Mean });
+                double meanPlot = useLog ? Math.Log10(Math.Max(1e-18, st.Mean)) : st.Mean;
+                var meanPt = plt.Add.ScatterPoints(new double[] { pos }, new double[] { meanPlot });
                 meanPt.Color = ScottPlot.Colors.Green;
+                meanPt.MarkerShape = ScottPlot.MarkerShape.FilledTriangleUp;
                 meanPt.MarkerSize = 8;
                 if (pos == 1) meanPt.LegendText = "Mean";
 
                 // Legend item per group
-                var dummy = plt.Add.ScatterPoints(new double[] { pos }, new double[] { st.Median });
+                var dummy = plt.Add.ScatterPoints(new double[] { pos }, new double[] { midVal });
                 dummy.Color = spColor;
                 dummy.MarkerSize = 0.1f;
                 dummy.LegendText = gName;
@@ -321,31 +332,35 @@ namespace RptPlotterCs.UI
             double specT = tParts.Count >= 2 && !double.IsNaN(tParts[1]) ? tParts[1] : _state.Target;
             double specH = tParts.Count >= 3 && !double.IsNaN(tParts[2]) ? tParts[2] : _state.USL;
 
-            if (!double.IsNaN(specL))
+            if (!double.IsNaN(specL) && (!useLog || specL > 0))
             {
-                var hl = plt.Add.HorizontalLine(specL);
+                var hl = plt.Add.HorizontalLine(useLog ? Math.Log10(specL) : specL);
                 hl.Color = ScottPlot.Colors.Red;
                 hl.LineWidth = 1.5f;
                 hl.LinePattern = ScottPlot.LinePattern.Dashed;
             }
-            if (!double.IsNaN(specT))
+            if (!double.IsNaN(specT) && (!useLog || specT > 0))
             {
-                var hl = plt.Add.HorizontalLine(specT);
+                var hl = plt.Add.HorizontalLine(useLog ? Math.Log10(specT) : specT);
                 hl.Color = ScottPlot.Colors.Blue;
                 hl.LineWidth = 1.5f;
                 hl.LinePattern = ScottPlot.LinePattern.Dashed;
             }
-            if (!double.IsNaN(specH))
+            if (!double.IsNaN(specH) && (!useLog || specH > 0))
             {
-                var hl = plt.Add.HorizontalLine(specH);
+                var hl = plt.Add.HorizontalLine(useLog ? Math.Log10(specH) : specH);
                 hl.Color = ScottPlot.Colors.Red;
                 hl.LineWidth = 1.5f;
                 hl.LinePattern = ScottPlot.LinePattern.Dashed;
             }
 
+            if (useLog) ScottPlotHelpers.ApplyLog10TickFormatter(plt.Axes.Left);
+            else ScottPlotHelpers.ApplyLinearTickFormatter(plt.Axes.Left);
+
             plt.Axes.Bottom.TickGenerator = new ScottPlot.TickGenerators.NumericManual(xTicks.ToArray());
             plt.Title($"Boxplot - {srcName}");
             plt.YLabel(srcName);
+            plt.Legend.FontSize = fsize;
             plt.ShowLegend();
             plt.Axes.AutoScale();
             _formsPlot.Refresh();
@@ -364,7 +379,10 @@ namespace RptPlotterCs.UI
             {
                 int w = Math.Max(960, fp.Width);
                 int h = Math.Max(640, fp.Height);
-                fp.Plot.SavePng(sfd.FileName, w, h);
+                string ext = Path.GetExtension(sfd.FileName).ToLowerInvariant();
+                if (ext == ".svg") fp.Plot.SaveSvg(sfd.FileName, w, h);
+                else if (ext == ".jpg" || ext == ".jpeg") fp.Plot.SaveJpeg(sfd.FileName, w, h);
+                else fp.Plot.SavePng(sfd.FileName, w, h);
                 MessageBox.Show($"已儲存圖片：\n{sfd.FileName}", "完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
         }
@@ -545,10 +563,15 @@ namespace RptPlotterCs.UI
             string label = string.IsNullOrEmpty(expr) ? (useY ? "y_plot" : "x_plot") : expr;
             Text = $"NPP - {label}";
 
-            double[] vals = ExpressionEngine.EvaluateExpression(_df, expr, factor, _state.UseWaferMedian);
+            string plotColKey = useY ? "y_plot" : "x_plot";
+            double[] vals = _df.HasDoubleColumn(plotColKey)
+                ? _df.GetDoubleColumn(plotColKey)
+                : ExpressionEngine.EvaluateExpression(_df, expr, factor, _state.UseWaferMedian);
             int[][] groupBuckets = _df.GetOrBuildGroupBucketIndex(out string[] groupNames);
 
             string normMode = _rbNormAvg.Checked ? "avg" : (_rbNormMedian.Checked ? "median" : "raw");
+            bool useLogX = normMode == "raw" && (useY ? _state.LogY : _state.LogX);
+            float fsize = float.TryParse(_txtFontSize.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out float fs) ? Math.Max(6f, fs) : 9f;
             bool normFallback = false;
 
             for (int g = 0; g < groupNames.Length; g++)
@@ -563,8 +586,9 @@ namespace RptPlotterCs.UI
                 for (int i = 0; i < rows.Length; i++)
                 {
                     double v = vals[rows[i]];
-                    if (!double.IsNaN(v) && !double.IsInfinity(v))
-                        gVals[vc++] = v;
+                    if (double.IsNaN(v) || double.IsInfinity(v)) continue;
+                    if (useLogX && v <= 0.0) continue;
+                    gVals[vc++] = v;
                 }
                 if (vc < 2) continue;
 
@@ -601,7 +625,7 @@ namespace RptPlotterCs.UI
                 double[] zScores = new double[vc];
                 for (int i = 0; i < vc; i++)
                 {
-                    xSorted[i] = gVals[i];
+                    xSorted[i] = useLogX ? Math.Log10(gVals[i]) : gVals[i];
                     double p = (i + 0.5) / vc;
                     zScores[i] = QuickStats.NormalPpf(p);
                 }
@@ -613,6 +637,9 @@ namespace RptPlotterCs.UI
                 sp.LineWidth = 1.6f;
                 sp.LegendText = gName;
             }
+
+            if (useLogX) ScottPlotHelpers.ApplyLog10TickFormatter(plt.Axes.Bottom);
+            else ScottPlotHelpers.ApplyLinearTickFormatter(plt.Axes.Bottom);
 
             // Dual Y-axis ticks: Left = Normal Probability Z (-2..2), Right = Cumulative Probability (%)
             ScottPlot.Tick[] leftTicks = new ScottPlot.Tick[]
