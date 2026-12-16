@@ -31,13 +31,288 @@ from matplotlib.collections import (
 
 from matplotlib.transforms import blended_transform_factory
 from matplotlib.transforms import ScaledTranslation
+from matplotlib.transforms import Affine2D, Bbox
 
 import matplotlib.ticker as mticker
+
+from matplotlib.artist import Artist
+from matplotlib import cbook
+from matplotlib.text import Text
+from matplotlib.font_manager import FontProperties
+from matplotlib.backends.backend_agg import RendererAgg, get_hinting_flag
 
 from .clipboard import copy_fig_to_clipboard_windows
 
 # Empty cell 時 share one empty ndarray（只 read，never modified）
 _EMPTY_VALUES = np.array([], dtype=float)
+
+# ------------------------------------------------------------
+# Batched text rendering
+# 大量同風格文字（stats / x tick labels，可達數萬個 Text artist）
+# 改用「每個唯一文字列只 rasterize 一次成 alpha bitmap，之後 blit」，
+# 輸出與逐個 matplotlib Text 逐像素相同（Agg renderer 下）。
+# 非 Agg renderer（存 PDF/SVG 等）自動退回逐個 Text 繪製。
+# ------------------------------------------------------------
+_TEXT_BLIT_CACHE: Dict[tuple, Optional[tuple]] = {}
+
+
+def _text_bitmap(prop, line, angle, dpi, antialiased):
+   """Rasterize *line* once (already rotated by *angle*) into an alpha bitmap.
+
+   Blit rule（與 RendererAgg.draw_text 完全一致）：
+   agg.draw_text_image(alpha, x_r + off_col, y_r + 1 + off_row + H, 0, gc)
+   其中 x_r / y_r 是 draw_text 取整後的座標（+1 之前）。
+   回傳 None 表示該文字列不產生任何像素。
+   """
+   key = (line, angle, float(dpi), float(prop.get_size()),
+          tuple(prop.get_family()), antialiased)
+   ent = _TEXT_BLIT_CACHE.get(key)
+   if ent is not None:
+      return ent
+
+   margin = 32
+   ent = None
+   for _attempt in range(4):
+      # buffer 依文字實際寬高（含旋轉）決定，避免長文字被裁切。
+      # 旋轉後墨跡相對 anchor 的延伸方向隨角度改變，
+      # 以四角變換求 col/row offset 範圍後再定位 anchor。
+      meas = RendererAgg(64, 64, dpi)
+      w_px, h_px, _ = meas.get_text_width_height_descent(line, prop, False)
+      rad = math.radians(angle)
+      cos_t, sin_t = math.cos(rad), math.sin(rad)
+      col_offs = [0.0, w_px * cos_t, -h_px * sin_t,
+                  w_px * cos_t - h_px * sin_t]
+      row_offs = [0.0, -w_px * sin_t, -h_px * cos_t,
+                  -w_px * sin_t - h_px * cos_t]
+      cmin, cmax = min(col_offs), max(col_offs)
+      rmin, rmax = min(row_offs), max(row_offs)
+      buf_w = int(math.ceil(cmax - cmin)) + 4 * margin
+      buf_h = int(math.ceil(rmax - rmin)) + 4 * margin
+      cap = RendererAgg(buf_w, buf_h, dpi)
+      font = cap._prepare_font(prop)
+      font.set_text(line, 0.0, flags=get_hinting_flag())
+      font.draw_glyphs_to_bitmap(antialiased=antialiased)
+      d = font.get_descent() / 64.0
+      xo, yo = font.get_bitmap_offset()
+      xo /= 64.0
+      yo /= 64.0
+      xd = d * sin_t
+      yd = d * cos_t
+      ox = 2 * margin - cmin
+      oy = buf_h - 2 * margin - rmax
+      x_cap = round(ox + xo + xd)
+      y_cap = round(oy + yo + yd) + 1
+      gc = cap.new_gc()
+      gc.set_foreground((0.0, 0.0, 0.0, 1.0))
+      gc.set_alpha(None)
+      gc.set_clip_rectangle(None)
+      gc.set_antialiased(antialiased)
+      cap._renderer.draw_text_image(font, x_cap, y_cap, angle, gc)
+      arr = np.asarray(cap.buffer_rgba())[..., 3]
+      ys, xs = np.where(arr > 0)
+      if len(ys) == 0:
+         ent = None
+         break
+      r0, r1 = int(ys.min()), int(ys.max())
+      c0, c1 = int(xs.min()), int(xs.max())
+      # bitmap 被 buffer 邊緣裁到 → 放大 margin 重捕
+      if r0 == 0 or c0 == 0 or r1 >= arr.shape[0] - 1 or c1 >= arr.shape[1] - 1:
+         margin *= 2
+         continue
+      alpha = np.ascontiguousarray(arr[r0:r1 + 1, c0:c1 + 1])
+      H = r1 - r0 + 1
+      ent = (alpha, H, c0 - x_cap, r0 - y_cap, d, xo, yo)
+      break
+
+   if len(_TEXT_BLIT_CACHE) > 200000:
+      _TEXT_BLIT_CACHE.clear()
+   _TEXT_BLIT_CACHE[key] = ent
+   return ent
+
+
+class BatchedTextArtist(Artist):
+   """大量同風格文字以快取 alpha bitmap blit 繪製的 Artist。
+
+   與逐個 ax.text(...) 的差異只在繪製方式；座標、對齊、旋轉、
+   bbox（供 bbox_inches="tight" 使用）皆複刻 matplotlib Text 行為。
+   """
+
+   def __init__(self, xs, ys, labels, font_size, ha="left", va="baseline",
+                rotation=0.0, color="black", antialiased=True):
+      super().__init__()
+      self._xs = np.asarray(xs, dtype=float)
+      self._ys = np.asarray(ys, dtype=float)
+      self._labels = list(labels)
+      self._prop = FontProperties(size=font_size)
+      self._ha = ha
+      self._va = va
+      self._rotation = float(rotation)
+      self._color = color
+      self._antialiased = antialiased
+      self._layout_cache: Dict[tuple, tuple] = {}
+      self.set_clip_on(False)
+
+   def _layout(self, renderer, label):
+      """複刻 Text._get_layout（固定 ha/va/rotation，無 anchor 模式）。"""
+      key = (label, renderer.dpi)
+      ent = self._layout_cache.get(key)
+      if ent is not None:
+         return ent
+      prop = self._prop
+      lines = label.split("\n")
+      _, lp_h, lp_d = renderer.get_text_width_height_descent(
+         "lp", prop, ismath=False)
+      linespacing = 1.2
+      min_dy = (lp_h - lp_d) * linespacing
+      ws, ys_ = [], []
+      thisy = 0.0
+      baseline = 0.0
+      d = 0.0
+      for i, line in enumerate(lines):
+         if line:
+            w, h, d = renderer.get_text_width_height_descent(
+               line, prop, ismath=False)
+         else:
+            w = h = d = 0
+         h = max(h, lp_h)
+         d = max(d, lp_d)
+         ws.append(w)
+         baseline = (h - d) - thisy
+         if i == 0:
+            thisy = -(h - d)
+         else:
+            thisy -= max(min_dy, (h - d) * linespacing)
+         ys_.append(thisy)
+         thisy -= d
+      descent = d
+      width = max(ws)
+      ymin = ys_[-1] - descent
+      M = Affine2D().rotate_deg(self._rotation)
+      corners = M.transform(np.array([(0.0, ymin), (0.0, 0.0),
+                                      (width, 0.0), (width, ymin)]))
+      rxmin, rxmax = corners[:, 0].min(), corners[:, 0].max()
+      rymin, rymax = corners[:, 1].min(), corners[:, 1].max()
+      halign, valign = self._ha, self._va
+      if halign == "center":
+         offsetx = (rxmin + rxmax) / 2
+      elif halign == "right":
+         offsetx = rxmax
+      else:
+         offsetx = rxmin
+      if valign == "center":
+         offsety = (rymin + rymax) / 2
+      elif valign == "top":
+         offsety = rymax
+      elif valign == "baseline":
+         offsety = ymin + descent
+      elif valign == "center_baseline":
+         height = rymax - rymin
+         offsety = ymin + height - baseline / 2.0
+      else:
+         offsety = rymin
+      # multi-alignment 未指定時跟隨 ha（Text._get_multialignment）
+      if halign == "center":
+         offset_layout = [(width / 2 - w / 2, y) for w, y in zip(ws, ys_)]
+      elif halign == "right":
+         offset_layout = [(width - w, y) for w, y in zip(ws, ys_)]
+      else:
+         offset_layout = [(0.0, y) for y in ys_]
+      xys = M.transform(np.array(offset_layout)) - (offsetx, offsety)
+      bbox = Bbox.from_bounds(rxmin - offsetx, rymin - offsety,
+                              rxmax - rxmin, rymax - rymin)
+      ent = (tuple((lines[i], float(xys[i, 0]), float(xys[i, 1]))
+                   for i in range(len(lines))), bbox)
+      self._layout_cache[key] = ent
+      return ent
+
+   def get_window_extent(self, renderer=None, dpi=None):
+      fig = self.get_figure(root=True)
+      if renderer is None:
+         renderer = fig._get_renderer()
+      if dpi is None:
+         dpi = fig.dpi
+      trans = self.get_transform()
+      boxes = []
+      for i, label in enumerate(self._labels):
+         if not label:
+            continue
+         x, y = trans.transform((self._xs[i], self._ys[i]))
+         if not (np.isfinite(x) and np.isfinite(y)):
+            continue
+         _, bbox = self._layout(renderer, label)
+         boxes.append(bbox.translated(x, y))
+      if not boxes:
+         return Bbox.unit()
+      return Bbox.union(boxes)
+
+   def get_tightbbox(self, renderer=None):
+      # ax.text 預設 clip_on=False → tight bbox 即 window extent
+      return self.get_window_extent(renderer)
+
+   def draw(self, renderer):
+      if not self._labels:
+         return
+      if type(renderer).__name__ != "RendererAgg":
+         self._draw_fallback(renderer)
+         return
+      trans = self.get_transform()
+      canvasw, canvash = renderer.get_canvas_width_height()
+      pts = trans.transform(np.column_stack([self._xs, self._ys]))
+      gc = renderer.new_gc()
+      gc.set_foreground(self._color)
+      gc.set_alpha(None)
+      gc.set_clip_rectangle(None)
+      gc.set_antialiased(self._antialiased)
+      angle = self._rotation
+      sin_ = math.sin(math.radians(angle))
+      cos_ = math.cos(math.radians(angle))
+      flip = renderer.flipy()
+      agg = renderer._renderer
+      for i in range(len(self._labels)):
+         px, py = pts[i]
+         if not (np.isfinite(px) and np.isfinite(py)):
+            continue
+         label = self._labels[i]
+         if not label:
+            continue
+         layout, _ = self._layout(renderer, label)
+         if any(cbook.is_math_text(line) for line, _, _ in layout):
+            self._fallback_text(i, label).draw(renderer)
+            continue
+         for line, ox, oy in layout:
+            if not line:
+               continue
+            ent = _text_bitmap(self._prop, line, angle,
+                               renderer.dpi, self._antialiased)
+            if ent is None:
+               continue
+            alpha, H, off_col, off_row, d, xo, yo = ent
+            x = round(px + ox + xo + d * sin_)
+            y = py + oy
+            if flip:
+               y = canvash - y
+            y = round(y + yo + d * cos_)
+            agg.draw_text_image(alpha, x + off_col,
+                                y + 1 + off_row + H, 0, gc)
+      gc.restore()
+      self.stale = False
+
+   def _fallback_text(self, index, label):
+      t = Text(
+         self._xs[index], self._ys[index], label,
+         figure=self.get_figure(root=True),
+         fontproperties=FontProperties(size=self._prop.get_size()),
+         ha=self._ha, va=self._va, rotation=self._rotation)
+      t.set_transform(self.get_transform())
+      t.set_clip_on(False)
+      t.set_zorder(self.get_zorder())
+      return t
+
+   def _draw_fallback(self, renderer):
+      for i, label in enumerate(self._labels):
+         if label:
+            self._fallback_text(i, label).draw(renderer)
+      self.stale = False
 
 
 class WellIsolationMixin:
@@ -2232,6 +2507,14 @@ class WellIsolationMixin:
        tick_size_pt = float(plt.rcParams["xtick.major.size"])
        tick_pad_pt = float(plt.rcParams["xtick.major.pad"])
        tick_color = plt.rcParams["xtick.color"]
+       text_color = plt.rcParams["text.color"]
+
+       # stats 文字先累積，每個 measure 結束後一次成批繪製
+       # （key: (id(ax), stat_ha) → [(x, y, text)]）
+       stat_batches: Dict[Tuple[int, str], List[Tuple[float, float, str]]] = {}
+       stat_axes: Dict[int, Any] = {}
+       stat_transforms: Dict[int, Any] = {}
+       stat_font_sizes: Dict[int, float] = {}
 
        def draw_stats_text(
            ax,
@@ -2277,17 +2560,13 @@ class WellIsolationMixin:
            if not text_lines:
                return
 
-           ax.text(
-               x,
-               y_position,
-               "\n".join(text_lines),
-               transform=transform,
-               ha=stat_ha,
-               va="bottom",
-               fontsize=font_size,
-               clip_on=False,
-               zorder=30
-           )
+           # 累積到批次，稍後以 BatchedTextArtist 一次繪製
+           key = (id(ax), stat_ha)
+           stat_batches.setdefault(key, []).append(
+               (x, y_position, "\n".join(text_lines)))
+           stat_axes[id(ax)] = ax
+           stat_transforms[id(ax)] = transform
+           stat_font_sizes[id(ax)] = font_size
        # ------------------------------------------------------------
        # 畫每个 Measure
        # Box / whisker / cap / median batched by Collection：
@@ -2427,6 +2706,31 @@ class WellIsolationMixin:
                        markeredgecolor="black",
                        zorder=20
                    )
+
+           # 本 measure 的 stats 文字一次成批加入
+           # （同 ha 共用一個 BatchedTextArtist，rasterize 快取共用）
+           for (ax_id, ha_key), entries in stat_batches.items():
+               if ax_id != id(ax) or not entries:
+                   continue
+               batch_ax = stat_axes[ax_id]
+               xs_s = [e[0] for e in entries]
+               ys_s = [e[1] for e in entries]
+               labels_s = [e[2] for e in entries]
+               stat_artist = BatchedTextArtist(
+                   xs_s,
+                   ys_s,
+                   labels_s,
+                   stat_font_sizes[ax_id],
+                   ha=ha_key,
+                   va="bottom",
+                   rotation=0.0,
+                   color=text_color,
+                   antialiased=True
+               )
+               stat_artist.set_transform(stat_transforms[ax_id])
+               stat_artist.set_zorder(30)
+               batch_ax.add_artist(stat_artist)
+           stat_batches.clear()
 
            # all cells empty时 nothing drawn for this measure
            if box_polygons:
@@ -2593,21 +2897,22 @@ class WellIsolationMixin:
                )
            )
 
-           for x_position, label_text in zip(
-               x_tick_positions,
-               x_tick_labels
-           ):
-               ax.text(
-                   x_position,
-                   0.0,
-                   label_text,
-                   transform=label_transform,
-                   rotation=x_label_rotation,
+           # tick labels 一次成批繪製（同風格，rasterize 快取共用）
+           if len(x_tick_labels) > 0:
+               tick_artist = BatchedTextArtist(
+                   x_tick_positions,
+                   [0.0] * len(x_tick_labels),
+                   x_tick_labels,
+                   x_label_font_size,
                    ha="center",
                    va="top",
-                   fontsize=x_label_font_size,
-                   zorder=2.01
+                   rotation=x_label_rotation,
+                   color=text_color,
+                   antialiased=True
                )
+               tick_artist.set_transform(label_transform)
+               tick_artist.set_zorder(2.01)
+               ax.add_artist(tick_artist)
            # Group 分隔線
            if split_by_hue:
                for separator_x in separator_positions:

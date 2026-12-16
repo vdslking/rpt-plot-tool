@@ -205,8 +205,13 @@ class PlotApp(UIMixin, DataMixin, ScatterMixin, DistributionMixin, WaferMixin, K
                 )
 
                 # 保留原程式：Scatter 使用整體、依序 X/Y IQR。
-                filtered = iqr_filter_df(base_df, "x_plot", k)
-                filtered = iqr_filter_df(filtered, "y_plot", k)
+                # 可用 GUI 開關關閉 IQR filter。
+                _iqr_var = getattr(self, "iqr_enabled_var", None)
+                if _iqr_var is None or bool(_iqr_var.get()):
+                    filtered = iqr_filter_df(base_df, "x_plot", k)
+                    filtered = iqr_filter_df(filtered, "y_plot", k)
+                else:
+                    filtered = base_df
 
                 # 套用暫時刪除（框選 + Del）
                 filtered = self._apply_temp_deletions(filtered, title)

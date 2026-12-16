@@ -370,6 +370,13 @@ class ScatterMixin:
         ax.clear()
         s_value = float(self.scatter_s_var.get())
         show_median = bool(self.show_median_var.get())
+        _edge_var = getattr(self, "marker_edge_var", None)
+        show_marker_edge = True if _edge_var is None else bool(_edge_var.get())
+        marker_edge_kwargs = (
+            {"edgecolors": "black", "linewidths": 0.6}
+            if show_marker_edge
+            else {"edgecolors": "none", "linewidths": 0.0}
+        )
 
         handles: List[Any] = []
         labels: List[str] = []
@@ -401,9 +408,8 @@ class ScatterMixin:
                     sub["y_plot"],
                     s=s_value,
                     c=color_dict.get(g, "gray"),
-                    edgecolors="black",
-                    linewidths=0.6,
-                    alpha=0.9
+                    alpha=0.9,
+                    **marker_edge_kwargs,
                 )
 
                 handles.append(
@@ -424,7 +430,8 @@ class ScatterMixin:
                 if sub.empty:
                     continue
                 ax.scatter(sub["x_plot"], sub["y_plot"], s=s_value,
-                           c=color_dict.get(g, "gray"), edgecolors="black", linewidths=0.6, alpha=0.9)
+                           c=color_dict.get(g, "gray"), alpha=0.9,
+                           **marker_edge_kwargs)
                 handles.append(mlines.Line2D([], [], color=color_dict.get(g, "gray"), marker="o",
                                              linestyle="None", markersize=(s_value ** 0.5), label=str(g)))
                 labels.append(str(g))
@@ -432,7 +439,8 @@ class ScatterMixin:
         # ---- target drawing（加入 4 個點的例外自動判斷）----
         sc0 = None
         sc2 = None
-        target_color = "lime" if do_corner else "gray"
+        _tgt_var = getattr(self, "target_color_var", None)
+        target_color = _tgt_var.get() if _tgt_var is not None else "lime"
         target_line_styles = [
             {"color": "gray", "linestyle": "--", "linewidth": 2},
             {"color": "DimGray", "linestyle": "-", "linewidth": 2.5},
@@ -484,7 +492,24 @@ class ScatterMixin:
 
         # ---- corner drawing + in/out ----
         if do_corner and setting.corner_x and setting.corner_y:
-            corner_handle = mlines.Line2D([], [], color="red", linestyle="-", linewidth=2, label="Corner")
+            corner_colors = [v.get() for v in getattr(self, "corner_box_colors", [])]
+            corner_widths = []
+            for w in getattr(self, "corner_box_widths", []):
+                try:
+                    corner_widths.append(max(0.1, float(w.get())))
+                except (TypeError, ValueError):
+                    corner_widths.append(2.0)
+
+            def _box_style(idx):
+                color = corner_colors[idx] if idx < len(corner_colors) else (
+                    "red" if idx == 0 else "gray")
+                width = corner_widths[idx] if idx < len(corner_widths) else 2.0
+                return color, width
+
+            first_color, first_width = _box_style(0)
+            corner_handle = mlines.Line2D([], [], color=first_color,
+                                          linestyle="-", linewidth=first_width,
+                                          label="Corner")
             handles.append(corner_handle)
             labels.append("Corner")
 
@@ -503,10 +528,10 @@ class ScatterMixin:
                 box_y = corner_y[start:end]
                 if len(box_x) < 3 or len(box_y) < 3:
                     continue
+                color, linewidth = _box_style(box_idx)
                 box_points = np.column_stack([box_x, box_y])
                 box_closed = np.vstack([box_points, box_points[0]])
-                color = "red" if box_idx == 0 else "gray"
-                ax.plot(box_closed[:, 0], box_closed[:, 1], color=color, linewidth=2)
+                ax.plot(box_closed[:, 0], box_closed[:, 1], color=color, linewidth=linewidth)
                 if box_idx == 0 and n_total > 0:
                     box_path = Path(box_points)
                     inside_mask = box_path.contains_points(pts, radius=-1e-3)

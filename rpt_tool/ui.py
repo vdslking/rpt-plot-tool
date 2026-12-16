@@ -15,6 +15,7 @@ from matplotlib.backends.backend_tkagg import (
 )
 
 from .clipboard import copy_fig_to_clipboard_windows
+from .constants import DEFAULT_COLORS
 from .utils import fmt, safe_filename
 
 
@@ -53,6 +54,20 @@ class UIMixin:
 
         # 暫時刪除（框選 + Del）模式開關
         self.delete_mode_var = tk.BooleanVar(value=False)
+
+        # scatter marker 框線開關
+        self.marker_edge_var = tk.BooleanVar(value=True)
+        # IQR filter 開關（scatter）
+        self.iqr_enabled_var = tk.BooleanVar(value=True)
+        # target 點顏色
+        self.target_color_var = tk.StringVar(value="lime")
+        # corner 框樣式：每框可分開調整顏色與粗細
+        self.corner_box_colors = [
+            tk.StringVar(value=c) for c in ("red", "gray", "gray")
+        ]
+        self.corner_box_widths = [
+            tk.DoubleVar(value=2.0) for _ in self.corner_box_colors
+        ]
 
         self._prev_state = {"title": None, "param": None, "plot_type": None}
 
@@ -329,7 +344,15 @@ class UIMixin:
             w.bind("<Return>", lambda e: self.request_draw())
             w.bind("<FocusOut>", lambda e: self.request_draw())
 
-        tk.Label(control_frame, text="IQR k 值").pack(anchor="w", pady=(10, 0))
+        iqr_row = tk.Frame(control_frame)
+        iqr_row.pack(anchor="w", pady=(10, 0))
+        tk.Label(iqr_row, text="IQR k 值").pack(side=tk.LEFT)
+        tk.Checkbutton(
+            iqr_row,
+            text="啟用 IQR filter",
+            variable=self.iqr_enabled_var,
+            command=self.request_draw,
+        ).pack(side=tk.LEFT, padx=(10, 0))
         self.k_scale = tk.Scale(control_frame, from_=1, to=500.0, orient=tk.HORIZONTAL,
                                 resolution=0.1, variable=self.k_var, length=300,
                                 command=lambda v: self.request_draw())
@@ -340,6 +363,13 @@ class UIMixin:
                                         resolution=5, variable=self.scatter_s_var, length=200,
                                         command=lambda v: self.request_draw())
         self.scatter_s_scale.pack(anchor="w")
+
+        tk.Checkbutton(
+            control_frame,
+            text="顯示 marker 框線",
+            variable=self.marker_edge_var,
+            command=self.request_draw,
+        ).pack(anchor="w")
 
         # ====== 新增：暫時刪除（框選 + Del）控制區 ======
         delete_frame = tk.LabelFrame(control_frame, text="暫時刪除資料點", padx=5, pady=5)
@@ -384,6 +414,33 @@ class UIMixin:
         for entry in (self.x_min_entry, self.x_max_entry, self.y_min_entry, self.y_max_entry):
             entry.bind("<Return>", lambda e: self.request_draw())
             entry.bind("<FocusOut>", lambda e: self.request_draw())
+
+        # ====== Corner / Target 樣式設定 ======
+        corner_frame = tk.LabelFrame(control_frame, text="Corner / Target 樣式", padx=5, pady=5)
+        corner_frame.pack(anchor="w", pady=(10, 0), fill=tk.X)
+
+        target_row = tk.Frame(corner_frame)
+        target_row.pack(anchor="w", pady=(0, 3))
+        tk.Label(target_row, text="Target 顏色:").pack(side=tk.LEFT)
+        self.target_color_btn = tk.Button(target_row, width=8, bg=self.target_color_var.get())
+        self.target_color_btn.pack(side=tk.LEFT, padx=(5, 0))
+        self.target_color_btn.config(command=lambda: self._pick_color(
+            self.target_color_var, self.target_color_btn))
+
+        for i, (cvar, wvar) in enumerate(zip(self.corner_box_colors, self.corner_box_widths)):
+            row = tk.Frame(corner_frame)
+            row.pack(anchor="w", pady=1)
+            tk.Label(row, text=f"Corner {i + 1} 顏色:").pack(side=tk.LEFT)
+            btn = tk.Button(row, width=8, bg=cvar.get())
+            btn.pack(side=tk.LEFT, padx=(5, 0))
+            btn.config(command=lambda v=cvar, b=btn: self._pick_color(v, b))
+            tk.Label(row, text="粗細:").pack(side=tk.LEFT, padx=(8, 0))
+            spin = tk.Spinbox(row, from_=0.5, to=10.0, increment=0.5, width=5,
+                              textvariable=wvar, command=self.request_draw)
+            spin.pack(side=tk.LEFT, padx=(2, 0))
+            spin.bind("<Return>", lambda e: self.request_draw())
+            spin.bind("<FocusOut>", lambda e: self.request_draw())
+        # =======================================
 
         tk.Button(control_frame, text="編輯顏色調色盤", command=self.open_palette_editor).pack(anchor="w", pady=5)
 
@@ -506,9 +563,24 @@ class UIMixin:
             print(f"偵測到資料檔拖曳: {rpt_data_files}")
             self.reload_rpt(file_paths=list(rpt_data_files))
 
+    def _pick_color(self, var: tk.StringVar, btn: tk.Button):
+        c = colorchooser.askcolor(color=var.get())
+        if c[1]:
+            var.set(c[1])
+            btn.config(bg=c[1])
+            self.request_draw()
+
+    def _reset_palette_to_default(self):
+        for var, default in zip(self.color_vars, DEFAULT_COLORS):
+            var.set(default)
+        self._refresh_palette_buttons()
+        self.request_draw()
+
     def open_palette_editor(self):
         win = tk.Toplevel(self.root)
         win.title("編輯顏色調色盤")
+
+        palette_buttons = []
 
         def pick_color(var: tk.StringVar, btn: tk.Button):
             c = colorchooser.askcolor(color=var.get())
@@ -522,6 +594,22 @@ class UIMixin:
             btn = tk.Button(win, width=8, bg=var.get())
             btn.grid(row=i, column=1, padx=3, pady=1)
             btn.config(command=lambda v=var, b=btn: pick_color(v, b))
+            palette_buttons.append(btn)
+
+        self._palette_buttons = palette_buttons
+
+        ttk.Button(
+            win, text="還原成預設顏色",
+            command=self._reset_palette_to_default,
+        ).grid(row=len(self.color_vars), column=0, columnspan=2, pady=(6, 2))
+
+    def _refresh_palette_buttons(self):
+        buttons = getattr(self, "_palette_buttons", [])
+        for btn, var in zip(buttons, self.color_vars):
+            try:
+                btn.config(bg=var.get())
+            except tk.TclError:
+                pass
 
     def show_context_menu(self, event):
         self.context_menu.tk_popup(event.x_root, event.y_root)
