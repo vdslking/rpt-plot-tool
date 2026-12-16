@@ -27,5 +27,16 @@ Summary_Report.pptx
 Thumbs.db
 desktop.ini
 
+# .NET 建置產物
+bin/
+obj/
+
 # 本機效能實驗區（benchmark 腳本、npz/prof 快照、合成測試資料）
 perf_lab/
+
+# 本機工作區
+n8n_wat/
+
+# C# 專案的本機備份複本
+csharp/RptPlotterCs/RptPlotterCs/
+csharp/RptPlotterCs/RptHeadless/

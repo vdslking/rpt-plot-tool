@@ -1,0 +1,7 @@
+* text=auto eol=crlf
+*.png binary
+*.jpg binary
+*.pptx binary
+*.docx binary
+*.parquet binary
+*.xlsx binary
