@@ -14,6 +14,11 @@ from matplotlib.backends.backend_tkagg import (
 )
 import matplotlib.patches as mpatches
 from .clipboard import copy_fig_to_clipboard_windows
+from .chart_settings import (
+    apply_figure_style,
+    default_style,
+    open_chart_settings,
+)
 from .utils import fmt, normal_ppf
 
 
@@ -180,6 +185,18 @@ class DistributionMixin:
             tk.Button(btn_frame, text="儲存圖片", command=save_fig).pack(side=tk.LEFT, padx=10)
             tk.Button(btn_frame, text="複製到剪貼簿", command=copy_fig).pack(side=tk.LEFT, padx=5)
 
+            # 右鍵圖表設定：標題/軸/LOG/格線/框線/範圍…（分頁式對話框）
+            chart_style = {"style": default_style("box")}
+
+            def open_style_dialog():
+                def applied(new_style):
+                    chart_style["style"] = new_style
+                    redraw()
+
+                open_chart_settings(win, "圖表設定", chart_style["style"], "box", applied)
+
+            tk.Button(btn_frame, text="圖表設定…", command=open_style_dialog).pack(side=tk.LEFT, padx=5)
+
             def redraw():
                 ax.clear()
 
@@ -289,6 +306,8 @@ class DistributionMixin:
                             pass
 
                 use_log = log_x if plot_col == "x_plot" else log_y
+                if chart_style["style"].log_y is not None:
+                    use_log = bool(chart_style["style"].log_y)
                 if use_log:
                     all_vals = np.concatenate([np.asarray(d) for d in data_list])
                     all_vals = all_vals[np.isfinite(all_vals)]
@@ -312,6 +331,12 @@ class DistributionMixin:
 
                 ax.grid(True, axis="y", linestyle="--", alpha=0.5)
                 fig.tight_layout()
+                try:
+                    apply_figure_style(
+                        fig, [ax], chart_style["style"], kind="box"
+                    )
+                except Exception:
+                    pass
                 canvas.draw()
 
             redraw()
@@ -463,6 +488,18 @@ class DistributionMixin:
             tk.Button(btn_frame, text="儲存圖片", command=save_fig).pack(side=tk.LEFT, padx=10)
             tk.Button(btn_frame, text="複製到剪貼簿", command=copy_fig).pack(side=tk.LEFT, padx=5)
 
+            # 右鍵圖表設定：標題/軸/LOG/格線/框線/範圍…（分頁式對話框）
+            chart_style = {"style": default_style("prob")}
+
+            def open_style_dialog():
+                def applied(new_style):
+                    chart_style["style"] = new_style
+                    redraw()
+
+                open_chart_settings(win, "圖表設定", chart_style["style"], "prob", applied)
+
+            tk.Button(btn_frame, text="圖表設定…", command=open_style_dialog).pack(side=tk.LEFT, padx=5)
+
             def redraw():
                 ax.clear()
                 ax2.clear()
@@ -516,6 +553,8 @@ class DistributionMixin:
                     )
 
                 use_log = norm_mode == "raw" and (log_x if plot_col == "x_plot" else log_y)
+                if chart_style["style"].log_x is not None:
+                    use_log = norm_mode == "raw" and bool(chart_style["style"].log_x)
                 if use_log:
                     ax.set_xscale("log", base=10)
 
@@ -559,6 +598,16 @@ class DistributionMixin:
 
                 ax.grid(True, which="both", linestyle="--", alpha=0.5)
                 fig.tight_layout()
+                try:
+                    apply_figure_style(
+                        fig,
+                        [ax],
+                        chart_style["style"],
+                        kind="prob",
+                        twin_axes=[ax2],
+                    )
+                except Exception:
+                    pass
                 canvas.draw()
 
             redraw()

@@ -559,16 +559,30 @@ class ScatterMixin:
             ax.set_yscale("log")
 
         if handles:
-            fig = ax.figure
-            fig_width = fig.get_size_inches()[0]
-            dpi = fig.dpi
-            item_width = float(self.legend_item_width_var.get())
-            max_ncol = max(1, int(fig_width * dpi / item_width))
-            ncol = min(len(handles), max_ncol)
+                    fig = ax.figure
+                    fig_width = fig.get_size_inches()[0]
+                    dpi = fig.dpi
+                    item_width = float(self.legend_item_width_var.get())
+                    max_ncol = max(1, int(fig_width * dpi / item_width))
+                    ncol_setting = int(self.legend_ncol_var.get())
+                    ncol = min(len(handles), max_ncol) if ncol_setting <= 0 else min(len(handles), ncol_setting)
+                    legend_loc = str(self.legend_loc_var.get())
 
-            ax.legend(handles=handles, labels=labels, title="",
-                      loc="upper center", bbox_to_anchor=(0.5, float(self.legend_y_var.get())),
-                      ncol=ncol, frameon=False, fontsize=self.legend_size_var.get())
+                    legend_kwargs = dict(
+                        handles=handles,
+                        labels=labels,
+                        title="",
+                        loc=legend_loc,
+                        ncol=ncol,
+                        frameon=False,
+                        fontsize=self.legend_size_var.get(),
+                    )
+                    if legend_loc == "upper center":
+                        legend_kwargs["bbox_to_anchor"] = (
+                            0.5,
+                            float(self.legend_y_var.get()),
+                        )
+                    ax.legend(**legend_kwargs)
 
         ax.set_title(f"{title}", y=float(self.legend_y_var.get()),
                      fontsize=self.title_size_var.get(), fontfamily="Calibri", fontweight="bold",

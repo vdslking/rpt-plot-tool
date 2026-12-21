@@ -14,6 +14,11 @@ from matplotlib.backends.backend_tkagg import (
 )
 import matplotlib.patches as patches
 from .clipboard import copy_fig_to_clipboard_windows
+from .chart_settings import (
+    apply_figure_style,
+    default_style,
+    open_chart_settings,
+)
 
 
 class WaferMixin:
@@ -298,6 +303,18 @@ class WaferMixin:
                     fig.colorbar(last_cf, ax=axes.ravel().tolist(), shrink=0.8, pad=0.02)
 
                 fig.suptitle(f"Wafer Map - {src_name}", fontsize=13, fontweight="bold")
+                try:
+                    apply_figure_style(
+                        fig,
+                        [a for a in axes.ravel().tolist() if a.get_visible()],
+                        chart_style["style"],
+                        kind="image",
+                        title_axes=[],
+                        label_axes=[],
+                        suptitle=True,
+                    )
+                except Exception:
+                    pass
                 canvas.draw_idle()
 
                 current_summary_df[0] = pd.DataFrame(stat_rows)
@@ -308,6 +325,18 @@ class WaferMixin:
             tk.Button(top_ctrl, text="重繪", command=update_plot, bg="#e0f0ff").pack(side=tk.LEFT, padx=6)
             tk.Button(top_ctrl, text="儲存圖片", command=save_fig).pack(side=tk.LEFT, padx=4)
             tk.Button(top_ctrl, text="複製圖片", command=copy_fig).pack(side=tk.LEFT, padx=4)
+
+            # 右鍵圖表設定：標題/格線/框線/範圍…（分頁式對話框；影像圖不適用 LOG/marker）
+            chart_style = {"style": default_style("image")}
+
+            def open_style_dialog():
+                def applied(new_style):
+                    chart_style["style"] = new_style
+                    update_plot()
+
+                open_chart_settings(win, "圖表設定", chart_style["style"], "image", applied)
+
+            tk.Button(top_ctrl, text="圖表設定…", command=open_style_dialog).pack(side=tk.LEFT, padx=4)
 
             update_plot()
 
@@ -418,6 +447,8 @@ class WaferMixin:
                 fig.clear()
                 ax = fig.add_subplot(111)
                 use_log = ylog_var.get()
+                if chart_style["style"].log_y is not None:
+                    use_log = bool(chart_style["style"].log_y)
                 try:
                     ncol = max(1, int(ncol_var.get()))
                 except Exception:
@@ -470,6 +501,12 @@ class WaferMixin:
                 if handles:
                     ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=ncol, fontsize=fs, frameon=False)
                 fig.tight_layout()
+                try:
+                    apply_figure_style(
+                        fig, [ax], chart_style["style"], kind="radius"
+                    )
+                except Exception:
+                    pass
                 canvas.draw_idle()
 
             tk.Button(ctrl, text="套用並重繪", command=update_plot, bg="#e0f0ff").pack(side=tk.LEFT, padx=6)
@@ -478,6 +515,18 @@ class WaferMixin:
                 text="複製到剪貼簿",
                 command=lambda: copy_fig_to_clipboard_windows(fig),
             ).pack(side=tk.LEFT, padx=4)
+
+            # 右鍵圖表設定：標題/軸/LOG/格線/框線/範圍…（分頁式對話框）
+            chart_style = {"style": default_style("radius")}
+
+            def open_style_dialog():
+                def applied(new_style):
+                    chart_style["style"] = new_style
+                    update_plot()
+
+                open_chart_settings(win, "圖表設定", chart_style["style"], "radius", applied)
+
+            tk.Button(ctrl, text="圖表設定…", command=open_style_dialog).pack(side=tk.LEFT, padx=4)
 
             update_plot()
 

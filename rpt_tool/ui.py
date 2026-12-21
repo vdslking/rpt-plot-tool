@@ -42,6 +42,8 @@ class UIMixin:
 
         self.legend_item_width_var = tk.DoubleVar(value=110.0)
         self.legend_y_var = tk.DoubleVar(value=1.15)
+        self.legend_ncol_var = tk.IntVar(value=0)  # 0 = 自動
+        self.legend_loc_var = tk.StringVar(value="upper center")
         self.title_size_var = tk.IntVar(value=22)
         self.label_size_var = tk.IntVar(value=16)
         self.tick_size_var = tk.IntVar(value=12)
@@ -586,6 +588,8 @@ class UIMixin:
         self.stats_tree.bind("<Button-3>", self.show_tree_menu)
 
         self.context_menu = tk.Menu(self.root, tearoff=0)
+        self.context_menu.add_command(label="圖表設定…", command=self.open_chart_settings)
+        self.context_menu.add_separator()
         self.context_menu.add_command(label="儲存圖片…", command=self.save_figure)
         self.context_menu.add_command(label="複製到剪貼簿", command=lambda: copy_fig_to_clipboard_windows(self.fig))
         self.context_menu.add_separator()
@@ -1010,6 +1014,27 @@ class UIMixin:
 
     def show_context_menu(self, event):
         self.context_menu.tk_popup(event.x_root, event.y_root)
+
+    def open_chart_settings(self):
+        """Open the per-chart settings dialog for the current plot."""
+        from .chart_settings import (
+            ChartStyle,
+            default_style,
+            open_chart_settings,
+        )
+
+        kind = self.plot_type_var.get()
+        style = getattr(self, "plot_style", None)
+        if style is None or not isinstance(style, ChartStyle):
+            style = default_style(kind)
+        if kind not in ("scatter", "box"):
+            style = default_style("scatter")
+
+        def applied(new_style):
+            # _apply_plot_style lives on PlotApp (the concrete class).
+            self._apply_plot_style(new_style)
+
+        open_chart_settings(self.root, "圖表設定", style, kind, applied)
 
     def show_tree_menu(self, event):
         if self.stats_tree.identify_row(event.y):

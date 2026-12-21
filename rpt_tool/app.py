@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
+from dataclasses import replace
+
 import numpy as np
 import traceback
 import pandas as pd
@@ -14,6 +16,12 @@ from tkinter import filedialog, ttk, messagebox, colorchooser
 from matplotlib.ticker import FixedLocator
 
 from .constants import DEFAULT_COLORS
+from .chart_settings import (
+    ChartStyle,
+    apply_figure_style,
+    default_style,
+    open_chart_settings,
+)
 from .data import DataMixin
 from .device_charts import DeviceChartMixin
 from .distributions import DistributionMixin
@@ -83,6 +91,10 @@ class PlotApp(UIMixin, DataMixin, ScatterMixin, DistributionMixin, WaferMixin, K
         # UI widgets
         self._build_ui()
 
+        # 每種 Plot Type 獨立的樣式（右鍵「圖表設定…」所用）
+        self.plot_styles: Dict[str, ChartStyle] = {"scatter": None, "box": None}
+        self.plot_style: Optional[ChartStyle] = None
+
         # 初次繪圖
         self.draw_plot()
 
@@ -146,6 +158,116 @@ class PlotApp(UIMixin, DataMixin, ScatterMixin, DistributionMixin, WaferMixin, K
                 pass
         self._draw_after_id = self.root.after(self._debounce_ms, self.draw_plot)
 
+    def _default_plot_style(self, setting: Optional[Setting] = None,
+                            parameter: Optional[str] = None,
+                            plot_type: str = "scatter") -> ChartStyle:
+        """Build a style that matches the current sidebar/settings (no-op on first draw)."""
+        if plot_type == "box":
+            return ChartStyle(
+                title=f"{parameter} BoxPlot" if parameter else "BoxPlot",
+                xlabel="Lot Group",
+                ylabel=parameter or "",
+                title_size=int(self.title_size_var.get()),
+                label_size=int(self.label_size_var.get()),
+                tick_size=int(self.tick_size_var.get()),
+                legend_visible=False,
+                legend_ncol=0,
+                legend_loc="best",
+                grid_visible=True,
+                grid_style="--",
+                grid_color="#b0b0b0",
+                grid_linewidth=0.7,
+                grid_alpha=0.7,
+                top_spine=False,
+                right_spine=False,
+            )
+
+        return ChartStyle(
+            title=setting.title if setting is not None else "",
+            xlabel=setting.xlabel if setting is not None else "",
+            ylabel=setting.ylabel if setting is not None else "",
+            title_size=int(self.title_size_var.get()),
+            label_size=int(self.label_size_var.get()),
+            tick_size=int(self.tick_size_var.get()),
+            legend_size=int(self.legend_size_var.get()),
+            legend_visible=True,
+            legend_ncol=0,
+            legend_loc="upper center",
+            legend_bbox_y=float(self.legend_y_var.get()),
+            log_x=bool(setting.log_x) if setting is not None else None,
+            log_y=bool(setting.log_y) if setting is not None else None,
+            grid_visible=False,
+            grid_style="--",
+            grid_color="#b0b0b0",
+            grid_linewidth=0.7,
+            grid_alpha=0.7,
+            top_spine=False,
+            right_spine=False,
+            marker="o",
+            markersize=max(1.0, float(self.scatter_s_var.get()) ** 0.5),
+            linestyle="-",
+            linewidth=1.5,
+        )
+
+    def _ensure_plot_style(self, plot_type: str,
+                           setting: Optional[Setting] = None,
+                           parameter: Optional[str] = None) -> ChartStyle:
+        if self.plot_styles.get(plot_type) is None:
+            self.plot_styles[plot_type] = self._default_plot_style(
+                setting=setting, parameter=parameter, plot_type=plot_type
+            )
+        self.plot_style = self.plot_styles[plot_type]
+        return self.plot_style
+
+    def _apply_plot_style(self, style: ChartStyle) -> None:
+        """Apply a style from ChartSettingsDialog and sync the sidebar controls."""
+        kind = self.plot_type_var.get()
+        self.plot_styles[kind] = style
+        self.plot_style = style
+
+        self.title_size_var.set(int(style.title_size))
+        self.label_size_var.set(int(style.label_size))
+        self.tick_size_var.set(int(style.tick_size))
+        self.legend_size_var.set(int(style.legend_size))
+        self.legend_ncol_var.set(int(style.legend_ncol))
+        self.legend_loc_var.set(style.legend_loc)
+        self.legend_y_var.set(float(style.legend_bbox_y))
+        self.x_min_var.set("" if style.xmin is None else f"{style.xmin:g}")
+        self.x_max_var.set("" if style.xmax is None else f"{style.xmax:g}")
+        self.y_min_var.set("" if style.ymin is None else f"{style.ymin:g}")
+        self.y_max_var.set("" if style.ymax is None else f"{style.ymax:g}")
+
+        # Keep the setting used by sub-charts (probability/boxplot) in sync.
+        if kind == "scatter" and self.plot_state.setting is not None:
+            old = self.plot_state.setting
+            self.plot_state.setting = replace(
+                old,
+                title=style.title or old.title,
+                xlabel=style.xlabel or old.xlabel,
+                ylabel=style.ylabel or old.ylabel,
+                log_x=style.log_x if style.log_x is not None else old.log_x,
+                log_y=style.log_y if style.log_y is not None else old.log_y,
+            )
+        self.request_draw()
+
+    def _apply_plot_artists(self) -> None:
+        """Re-apply the active style to the freshly drawn artists."""
+        style = getattr(self, "plot_style", None)
+        if style is None:
+            return
+        kind = self.plot_type_var.get()
+        try:
+            apply_figure_style(
+                self.fig,
+                [self.ax],
+                style,
+                kind=kind,
+                title_axes=[self.ax],
+                label_axes=[self.ax],
+            )
+        except Exception:
+            traceback.print_exc()
+
     def draw_plot(self):
         # 無論是立即重繪或 after callback，都取消既有排程。
         pending = self._draw_after_id
@@ -183,6 +305,7 @@ class PlotApp(UIMixin, DataMixin, ScatterMixin, DistributionMixin, WaferMixin, K
         hue_order = []
         color_dict = {}
         setting = None
+        effective_setting = None
 
         try:
             k = optional_float(self.k_var.get())
@@ -201,8 +324,29 @@ class PlotApp(UIMixin, DataMixin, ScatterMixin, DistributionMixin, WaferMixin, K
                 if setting is None:
                     raise ValueError(f"找不到設定：{title}")
 
+                # 右鍵「圖表設定…」的樣式（首次繪圖時與目前設定一致）
+                plot_style = self._ensure_plot_style(
+                    "scatter", setting=setting, parameter=parameter
+                )
+                effective_setting = replace(
+                    setting,
+                    title=plot_style.title or setting.title,
+                    xlabel=plot_style.xlabel or setting.xlabel,
+                    ylabel=plot_style.ylabel or setting.ylabel,
+                    log_x=(
+                        plot_style.log_x
+                        if plot_style.log_x is not None
+                        else setting.log_x
+                    ),
+                    log_y=(
+                        plot_style.log_y
+                        if plot_style.log_y is not None
+                        else setting.log_y
+                    ),
+                )
+
                 base_df, _, _ = self._compute_scatter_data_cached(
-                    setting
+                    effective_setting
                 )
 
                 # 保留原程式：Scatter 使用整體、依序 X/Y IQR。
@@ -229,7 +373,7 @@ class PlotApp(UIMixin, DataMixin, ScatterMixin, DistributionMixin, WaferMixin, K
                 ) = self._scatter_stats_and_plot(
                     self.ax,
                     filtered,
-                    setting,
+                    effective_setting,
                     hue_col_override=ref_hue_col,
                 )
 
@@ -262,6 +406,10 @@ class PlotApp(UIMixin, DataMixin, ScatterMixin, DistributionMixin, WaferMixin, K
                 if parameter not in self.df_output:
                     raise ValueError(f"找不到參數：{parameter}")
 
+                plot_style = self._ensure_plot_style(
+                    "box", setting=None, parameter=parameter
+                )
+
                 factor = 1.0
                 lsl = None
                 target = None
@@ -285,10 +433,13 @@ class PlotApp(UIMixin, DataMixin, ScatterMixin, DistributionMixin, WaferMixin, K
                         target = optional_float(spec.get("TARGET"))
                         usl = optional_float(spec.get("SPEC Hi"))
 
-                use_log = (
-                    "br" in parameter.lower()
-                    or "iof" in parameter.lower()
-                )
+                if plot_style.log_y is not None:
+                    use_log = bool(plot_style.log_y)
+                else:
+                    use_log = (
+                        "br" in parameter.lower()
+                        or "iof" in parameter.lower()
+                    )
 
                 (
                     df_merged,
@@ -383,31 +534,31 @@ class PlotApp(UIMixin, DataMixin, ScatterMixin, DistributionMixin, WaferMixin, K
                 )
 
                 self.ax.set_title(
-                    f"{parameter} BoxPlot",
-                    fontsize=self.title_size_var.get(),
+                    plot_style.title or f"{parameter} BoxPlot",
+                    fontsize=plot_style.title_size,
                     fontfamily="Calibri",
                     fontweight="bold",
                 )
 
                 self.ax.set_xlabel(
-                    "Lot Group",
-                    fontsize=self.label_size_var.get(),
+                    plot_style.xlabel or "Lot Group",
+                    fontsize=plot_style.label_size,
                     fontfamily="Calibri",
                 )
 
                 self.ax.set_ylabel(
-                    parameter,
-                    fontsize=self.label_size_var.get(),
+                    plot_style.ylabel or parameter,
+                    fontsize=plot_style.label_size,
                     fontfamily="Calibri",
                 )
 
                 self.ax.tick_params(
                     axis="both",
-                    labelsize=self.tick_size_var.get(),
+                    labelsize=plot_style.tick_size,
                 )
 
-                self.ax.spines["top"].set_visible(False)
-                self.ax.spines["right"].set_visible(False)
+                self.ax.spines["top"].set_visible(plot_style.top_spine)
+                self.ax.spines["right"].set_visible(plot_style.right_spine)
 
                 minor_positions = [
                     position + 0.5
@@ -416,14 +567,16 @@ class PlotApp(UIMixin, DataMixin, ScatterMixin, DistributionMixin, WaferMixin, K
                 self.ax.xaxis.set_minor_locator(
                     FixedLocator(minor_positions)
                 )
-                self.ax.grid(
-                    which="minor",
-                    axis="x",
-                    linestyle="--",
-                    color="gray",
-                    linewidth=0.7,
-                    alpha=0.7,
-                )
+                self.ax.grid(False)
+                if plot_style.grid_visible:
+                    self.ax.grid(
+                        which="both",
+                        axis="both",
+                        linestyle=plot_style.grid_style,
+                        color=plot_style.grid_color,
+                        linewidth=plot_style.grid_linewidth,
+                        alpha=plot_style.grid_alpha,
+                    )
                 self.ax.set_axisbelow(True)
 
                 colors = [
@@ -494,13 +647,14 @@ class PlotApp(UIMixin, DataMixin, ScatterMixin, DistributionMixin, WaferMixin, K
                 hue_col=hue_col,
                 hue_order=hue_order,
                 color_dict=color_dict,
-                setting=setting,
+                setting=effective_setting,
                 log_x=self.ax.get_xscale() == "log",
                 log_y=self.ax.get_yscale() == "log",
             )
 
             self._prev_state.update(current_state)
             self.update_stats_tree(stats_rows)
+            self._apply_plot_artists()
             self.canvas.draw_idle()
 
         except Exception as exc:
