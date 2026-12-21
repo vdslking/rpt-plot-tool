@@ -636,34 +636,371 @@ class UIMixin:
         self._refresh_palette_buttons()
         self.request_draw()
 
+    @staticmethod
+    def _format_index_ranges(indices: List[int]) -> str:
+        """將 0-based 索引轉為易讀的 1-based 區間字串，例如 [0,1,2,4] -> '1–3, 5'。"""
+        if not indices:
+            return ""
+        nums = sorted(set(i + 1 for i in indices))
+        parts: List[str] = []
+        start = prev = nums[0]
+        for n in nums[1:]:
+            if n == prev + 1:
+                prev = n
+            else:
+                parts.append(f"{start}–{prev}" if start != prev else f"{start}")
+                start = prev = n
+        parts.append(f"{start}–{prev}" if start != prev else f"{start}")
+        return ", ".join(parts)
+
     def open_palette_editor(self):
+        existing = getattr(self, "_palette_win", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.deiconify()
+                    existing.lift()
+                    existing.focus_force()
+                    return
+            except tk.TclError:
+                pass
+
         win = tk.Toplevel(self.root)
         win.title("編輯顏色調色盤")
+        win.resizable(False, False)
+        self._palette_win = win
 
-        palette_buttons = []
+        hint = ttk.Label(
+            win,
+            text="拖曳框選顏色框，再點任一已選框一次改色\nCtrl+點選多選｜Shift+點選連選｜Esc取消",
+            foreground="#475569",
+            justify=tk.LEFT,
+            padding=(8, 4, 8, 2),
+        )
+        hint.pack(fill=tk.X)
 
-        def pick_color(var: tk.StringVar, btn: tk.Button):
-            c = colorchooser.askcolor(color=var.get())
-            if c[1]:
-                var.set(c[1])
-                btn.config(bg=c[1])
-                self.request_draw()
+        n_colors = len(self.color_vars)
+        row_h = 20
+        top_pad = 4
+        bottom_pad = 4
+        num_x = 30
+        swatch_x0 = 38
+        swatch_x1 = 128
+        hex_x = 136
+        canvas_w = 220
+        canvas_h = top_pad + n_colors * row_h + bottom_pad
+
+        canvas = tk.Canvas(
+            win,
+            width=canvas_w,
+            height=canvas_h,
+            bg="#ffffff",
+            highlightthickness=1,
+            highlightbackground="#cbd5e1",
+        )
+        canvas.pack(padx=8, pady=(0, 3))
+
+        row_bg_ids: List[int] = []
+        num_ids: List[int] = []
+        swatch_ids: List[int] = []
+        inner_border_ids: List[int] = []
+        hex_ids: List[int] = []
+        row_boxes: List[Tuple[float, float, float, float]] = []
+        swatch_boxes: List[Tuple[float, float, float, float]] = []
 
         for i, var in enumerate(self.color_vars):
-            ttk.Label(win, text=f"{i + 1}").grid(row=i, column=0, padx=3, pady=1, sticky="e")
-            btn = tk.Button(win, width=8, bg=var.get())
-            btn.grid(row=i, column=1, padx=3, pady=1)
-            btn.config(command=lambda v=var, b=btn: pick_color(v, b))
-            palette_buttons.append(btn)
+            y0 = top_pad + i * row_h
+            y1 = y0 + row_h
+            cy = (y0 + y1) / 2
+            sy0 = y0 + 2
+            sy1 = y1 - 2
+            color = var.get()
 
-        self._palette_buttons = palette_buttons
+            bg_id = canvas.create_rectangle(
+                4, y0 + 1, canvas_w - 4, y1 - 1,
+                fill="#ffffff", outline="", width=1,
+            )
+            num_id = canvas.create_text(
+                num_x, cy, text=str(i + 1), anchor="e",
+                fill="#334155", font=("Arial", 9),
+            )
+            swatch_id = canvas.create_rectangle(
+                swatch_x0, sy0, swatch_x1, sy1,
+                fill=color, outline="#64748b", width=1,
+            )
+            inner_id = canvas.create_rectangle(
+                swatch_x0 + 2, sy0 + 2, swatch_x1 - 2, sy1 - 2,
+                fill="", outline="", width=1,
+            )
+            hex_id = canvas.create_text(
+                hex_x, cy, text=color.lower(), anchor="w",
+                fill="#64748b", font=("Consolas", 8),
+            )
+
+            row_bg_ids.append(bg_id)
+            num_ids.append(num_id)
+            swatch_ids.append(swatch_id)
+            inner_border_ids.append(inner_id)
+            hex_ids.append(hex_id)
+            row_boxes.append((6, y0 + 2, canvas_w - 6, y1 - 2))
+            swatch_boxes.append((swatch_x0, sy0, swatch_x1, sy1))
+
+        status_var = tk.StringVar(value="未選取（直接點選單一顏色框可單獨修改）")
+        status_label = ttk.Label(
+            win, textvariable=status_var, foreground="#1e40af",
+            padding=(8, 0, 8, 2), wraplength=canvas_w + 16, justify=tk.LEFT,
+        )
+        status_label.pack(fill=tk.X)
+
+        btn_frame = ttk.Frame(win, padding=(8, 4, 8, 8))
+        btn_frame.pack(fill=tk.X)
+
+        selected: set[int] = set()
+        anchor_idx: Optional[int] = None
+        hover_idx: Optional[int] = None
+        press_pos: Optional[Tuple[float, float]] = None
+        press_idx: Optional[int] = None
+        press_ctrl = False
+        press_shift = False
+        is_dragging = False
+        base_selection: set[int] = set()
+        marquee_id: Optional[int] = None
+        drag_threshold = 5
+
+        def update_visuals():
+            if not canvas.winfo_exists():
+                return
+            for i, var in enumerate(self.color_vars):
+                color = var.get()
+                is_sel = i in selected
+                is_hov = i == hover_idx
+                if is_sel:
+                    canvas.itemconfigure(row_bg_ids[i], fill="#dbeafe", outline="#93c5fd")
+                    canvas.itemconfigure(num_ids[i], fill="#1d4ed8", font=("Arial", 9, "bold"))
+                    canvas.itemconfigure(swatch_ids[i], fill=color, outline="#2563eb", width=2)
+                    canvas.itemconfigure(inner_border_ids[i], outline="#ffffff")
+                    canvas.itemconfigure(hex_ids[i], text=color.lower(), fill="#1e40af")
+                else:
+                    canvas.itemconfigure(row_bg_ids[i], fill="#f1f5f9" if is_hov else "#ffffff", outline="")
+                    canvas.itemconfigure(num_ids[i], fill="#334155", font=("Arial", 9))
+                    canvas.itemconfigure(
+                        swatch_ids[i], fill=color,
+                        outline="#0f172a" if is_hov else "#64748b", width=1,
+                    )
+                    canvas.itemconfigure(inner_border_ids[i], outline="")
+                    canvas.itemconfigure(hex_ids[i], text=color.lower(), fill="#64748b")
+
+            if selected:
+                ranges = self._format_index_ranges(sorted(selected))
+                status_var.set(f"已選取 {len(selected)} 個：{ranges}")
+                apply_btn.config(state=tk.NORMAL)
+                clear_btn.config(state=tk.NORMAL)
+            else:
+                status_var.set("未選取（直接點選單一顏色框可單獨修改）")
+                apply_btn.config(state=tk.DISABLED)
+                clear_btn.config(state=tk.DISABLED)
+
+        def clear_marquee():
+            nonlocal marquee_id
+            if marquee_id is not None:
+                canvas.delete(marquee_id)
+                marquee_id = None
+
+        def swatch_at(x: float, y: float) -> Optional[int]:
+            for i, (sx0, sy0, sx1, sy1) in enumerate(swatch_boxes):
+                if sx0 <= x <= sx1 and sy0 <= y <= sy1:
+                    return i
+            return None
+
+        def rows_intersecting(rx0: float, ry0: float, rx1: float, ry1: float) -> set[int]:
+            hits: set[int] = set()
+            for i, (bx0, by0, bx1, by1) in enumerate(row_boxes):
+                if rx0 <= bx1 and rx1 >= bx0 and ry0 <= by1 and ry1 >= by0:
+                    hits.add(i)
+            return hits
+
+        def apply_color_to_indices(indices: List[int], initial_idx: int):
+            if not indices:
+                return
+            if len(indices) == 1:
+                title = f"選擇顏色 {indices[0] + 1}"
+            else:
+                ranges = self._format_index_ranges(indices)
+                title = f"一次設定 {len(indices)} 個顏色 ({ranges})"
+            c = colorchooser.askcolor(
+                color=self.color_vars[initial_idx].get(),
+                title=title,
+                parent=win,
+            )
+            if c and c[1]:
+                for idx in indices:
+                    self.color_vars[idx].set(c[1])
+                update_visuals()
+                self.request_draw()
+
+        def apply_to_selected():
+            if selected:
+                targets = sorted(selected)
+                apply_color_to_indices(targets, targets[0])
+
+        def clear_selection(event=None):
+            if selected:
+                selected.clear()
+                update_visuals()
+
+        def select_all(event=None):
+            selected.clear()
+            selected.update(range(n_colors))
+            update_visuals()
+            return "break"
+
+        def on_press(event):
+            nonlocal press_pos, press_idx, press_ctrl, press_shift, is_dragging, base_selection
+            x = canvas.canvasx(event.x)
+            y = canvas.canvasy(event.y)
+            press_pos = (x, y)
+            press_idx = swatch_at(x, y)
+            press_ctrl = bool(event.state & 0x0004)
+            press_shift = bool(event.state & 0x0001)
+            is_dragging = False
+            base_selection = set(selected)
+            clear_marquee()
+
+        def on_motion(event):
+            nonlocal is_dragging, marquee_id
+            if press_pos is None:
+                return
+            x = canvas.canvasx(event.x)
+            y = canvas.canvasy(event.y)
+            x0, y0 = press_pos
+            if not is_dragging:
+                if abs(x - x0) < drag_threshold and abs(y - y0) < drag_threshold:
+                    return
+                is_dragging = True
+            rx0, ry0 = min(x0, x), min(y0, y)
+            rx1, ry1 = max(x0, x), max(y0, y)
+            if marquee_id is None:
+                marquee_id = canvas.create_rectangle(
+                    rx0, ry0, rx1, ry1,
+                    fill="", outline="#2563eb", width=1.5, dash=(4, 2),
+                )
+            else:
+                canvas.coords(marquee_id, rx0, ry0, rx1, ry1)
+                canvas.tag_raise(marquee_id)
+            hits = rows_intersecting(rx0, ry0, rx1, ry1)
+            selected.clear()
+            if press_ctrl:
+                selected.update(base_selection | hits)
+            else:
+                selected.update(hits)
+            update_visuals()
+
+        def on_release(event):
+            nonlocal press_pos, press_idx, is_dragging, anchor_idx
+            if press_pos is None:
+                return
+            was_dragging = is_dragging
+            idx = press_idx
+            ctrl = press_ctrl
+            shift = press_shift
+            press_pos = None
+            press_idx = None
+            is_dragging = False
+            clear_marquee()
+
+            if was_dragging:
+                if selected:
+                    anchor_idx = idx if (idx is not None and idx in selected) else min(selected)
+                update_visuals()
+                return
+
+            if idx is None:
+                if not ctrl and not shift:
+                    clear_selection()
+                return
+
+            if shift and anchor_idx is not None:
+                lo, hi = sorted((anchor_idx, idx))
+                if not ctrl:
+                    selected.clear()
+                selected.update(range(lo, hi + 1))
+                update_visuals()
+                return
+
+            if ctrl:
+                if idx in selected:
+                    selected.remove(idx)
+                else:
+                    selected.add(idx)
+                anchor_idx = idx
+                update_visuals()
+                return
+
+            if idx in selected:
+                apply_color_to_indices(sorted(selected), idx)
+            else:
+                selected.clear()
+                anchor_idx = idx
+                update_visuals()
+                apply_color_to_indices([idx], idx)
+
+        def on_hover(event):
+            nonlocal hover_idx
+            if press_pos is not None:
+                return
+            x = canvas.canvasx(event.x)
+            y = canvas.canvasy(event.y)
+            idx = swatch_at(x, y)
+            if idx != hover_idx:
+                hover_idx = idx
+                canvas.config(cursor="hand2" if idx is not None else "")
+                update_visuals()
+
+        def on_leave(event):
+            nonlocal hover_idx
+            if hover_idx is not None:
+                hover_idx = None
+                canvas.config(cursor="")
+                update_visuals()
+
+        canvas.bind("<ButtonPress-1>", on_press)
+        canvas.bind("<B1-Motion>", on_motion)
+        canvas.bind("<ButtonRelease-1>", on_release)
+        canvas.bind("<Motion>", on_hover)
+        canvas.bind("<Leave>", on_leave)
+        win.bind("<Escape>", clear_selection)
+        win.bind("<Control-a>", select_all)
+        win.bind("<Control-A>", select_all)
+
+        top_btn_row = ttk.Frame(btn_frame)
+        top_btn_row.pack(fill=tk.X, pady=(0, 4))
+        apply_btn = ttk.Button(
+            top_btn_row, text="套用顏色到已選",
+            command=apply_to_selected, state=tk.DISABLED,
+        )
+        apply_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 3))
+        clear_btn = ttk.Button(
+            top_btn_row, text="清除選取",
+            command=clear_selection, state=tk.DISABLED,
+        )
+        clear_btn.pack(side=tk.LEFT)
 
         ttk.Button(
-            win, text="還原成預設顏色",
+            btn_frame, text="還原成預設顏色",
             command=self._reset_palette_to_default,
-        ).grid(row=len(self.color_vars), column=0, columnspan=2, pady=(6, 2))
+        ).pack(fill=tk.X)
+
+        self._palette_refresh_cb = update_visuals
+        self._palette_buttons = []
+        update_visuals()
 
     def _refresh_palette_buttons(self):
+        refresh_cb = getattr(self, "_palette_refresh_cb", None)
+        if callable(refresh_cb):
+            try:
+                refresh_cb()
+            except tk.TclError:
+                pass
         buttons = getattr(self, "_palette_buttons", [])
         for btn, var in zip(buttons, self.color_vars):
             try:
